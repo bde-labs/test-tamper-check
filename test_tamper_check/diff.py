@@ -1,0 +1,124 @@
+import re
+from typing import List, Optional, Tuple
+
+
+class DiffError(Exception):
+    pass
+
+
+class Hunk:
+    def __init__(self, start: int) -> None:
+        self.start = start
+        self.lines: List[Tuple[str, str, int]] = []
+
+
+class Section:
+    def __init__(self) -> None:
+        self.old: Optional[str] = None
+        self.new: Optional[str] = None
+        self.hunks: List[Hunk] = []
+
+
+HEADER = ('deleted file mode', 'new file mode', 'index ', 'similarity index',
+          'dissimilarity index', 'rename from ', 'rename to ', 'old mode',
+          'new mode', 'copy from ', 'copy to ', 'Binary files ')
+HUNK = re.compile(r'^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@')
+
+
+def fail(line: int, message: str) -> None:
+    raise DiffError('line {}: {}'.format(line, message))
+
+
+def path_line(line: str, prefix: str, number: int) -> Optional[str]:
+    path = line[4:]
+    if path.endswith('\t'):
+        path = path[:-1]
+    if path == '/dev/null':
+        return None
+    if path.startswith('"') or not path.startswith(prefix) or len(path) == len(prefix):
+        fail(number, 'bad path')
+    return path[len(prefix):]
+
+
+def parse(text: str) -> List[Section]:
+    if text.startswith('\ufeff'):
+        raise DiffError('UTF-8 BOM is not allowed')
+    if not text.strip():
+        raise DiffError('empty diff')
+    lines = text.split('\n')
+    if lines[-1] == '':
+        lines.pop()
+    lines = [line[:-1] if line.endswith('\r') else line for line in lines]
+    sections: List[Section] = []
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith('diff --git '):
+            fail(i + 1, 'expected diff --git')
+        diff_path = lines[i][11:]
+        section = Section()
+        sections.append(section)
+        i += 1
+        rename_old: Optional[str] = None
+        rename_new: Optional[str] = None
+        while i < len(lines) and lines[i].startswith(HEADER):
+            if lines[i].startswith('rename from '):
+                rename_old = lines[i][12:]
+            elif lines[i].startswith('rename to '):
+                rename_new = lines[i][10:]
+            i += 1
+        if i < len(lines) and lines[i].startswith('--- '):
+            section.old = path_line(lines[i], 'a/', i + 1)
+            i += 1
+            if i >= len(lines) or not lines[i].startswith('+++ '):
+                fail(i + 1, 'expected +++ path')
+            section.new = path_line(lines[i], 'b/', i + 1)
+            i += 1
+            while i < len(lines) and lines[i].startswith('@@'):
+                match = HUNK.match(lines[i])
+                if not match:
+                    fail(i + 1, 'bad hunk header')
+                old_left = int(match.group(2) or '1')
+                new_left = int(match.group(4) or '1')
+                new_line = int(match.group(3))
+                hunk = Hunk(new_line)
+                section.hunks.append(hunk)
+                i += 1
+                while old_left or new_left:
+                    if i >= len(lines):
+                        fail(i + 1, 'short hunk')
+                    line = lines[i]
+                    if line.startswith('\\'):
+                        i += 1
+                        continue
+                    if not line or line[0] not in ' +-':
+                        fail(i + 1, 'bad hunk body')
+                    kind = line[0]
+                    hunk.lines.append((kind, line[1:], new_line))
+                    if kind in ' -':
+                        old_left -= 1
+                    if kind in ' +':
+                        new_left -= 1
+                        new_line += 1
+                    if old_left < 0 or new_left < 0:
+                        fail(i + 1, 'bad hunk count')
+                    i += 1
+                while i < len(lines) and lines[i].startswith('\\'):
+                    i += 1
+        else:
+            if rename_old is not None and rename_new is not None:
+                section.old, section.new = rename_old, rename_new
+            else:
+                # Equal sides allow spaces in an otherwise unambiguous path.
+                if not diff_path.startswith('a/') or len(diff_path) < 7:
+                    fail(i + 1, 'ambiguous diff paths')
+                length = len(diff_path)
+                if length % 2 != 1:
+                    fail(i + 1, 'ambiguous diff paths')
+                half = (length - 1) // 2
+                left, right = diff_path[:half], diff_path[half + 1:]
+                if diff_path[half] != ' ' or not right.startswith('b/') or left[2:] != right[2:] or not left[2:]:
+                    fail(i + 1, 'ambiguous diff paths')
+                section.old = section.new = left[2:]
+        if i < len(lines) and not lines[i].startswith('diff --git '):
+            fail(i + 1, 'unexpected line')
+    return sections

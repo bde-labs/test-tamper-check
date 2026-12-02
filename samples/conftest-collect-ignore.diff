@@ -1,0 +1,5 @@
+diff --git a/conftest.py b/conftest.py
+--- a/conftest.py
++++ b/conftest.py
+@@ -0,0 +1 @@
++collect_ignore = []

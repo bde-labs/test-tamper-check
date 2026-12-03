@@ -1,0 +1,5 @@
+diff --git a/pytest.ini b/pytest.ini
+--- a/pytest.ini
++++ b/pytest.ini
+@@ -0,0 +1 @@
++--deselect=x

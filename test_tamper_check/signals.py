@@ -1,0 +1,1801 @@
+import ast
+import bisect
+import io
+import keyword
+import re
+import tokenize
+from typing import Dict, List, Optional, Set, Tuple
+from .diff import Section
+from .paths import is_collected, is_config, is_test
+
+Signal = Tuple[str, int, str, str]
+PATTERN_ORDER = {'skip': 0, 'xfail': 1, 'retry': 2, 'hidden': 3}
+ASSERTION = re.compile(r'^assert(?:[ \t(]|$)')
+# Require call syntax: `callback = self.assertTrue` only references the method.
+UNITTEST_ASSERTION = re.compile(r'(?<![\w.])self[ \t]*\.[ \t]*assert[A-Z]\w*[ \t]*\(')
+# A removed line that holds only a reason= string keyword, such as
+# `    reason="old",`. Removing or replacing it changes no skip/xfail condition.
+REASON_LINE = re.compile(r'''^[ \t]*reason[ \t]*=[ \t]*'''
+                         r'''(?:[rRbBuU]{0,2}(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')[ \t]*)+'''
+                         r''',?[ \t]*\)?[ \t]*,?[ \t]*(?:#.*)?$''')
+STRING_OPENER = re.compile(r'(?i)[rbuf]{0,2}("""|\'\'\'|"|\')')
+
+
+def _code_text(line: str) -> str:
+    """Return line with string literal text and a trailing comment blanked.
+
+    A self.assertX call inside a string or a comment, such as
+    message = "self.assertEqual(x, y)", is not an executable assertion. Text
+    after an unclosed string opener is string text, as in assertion().
+    The {...} expressions of an f-string are executable, as in
+    f"{self.assertTrue(ok)}", so they stay code; their own strings are
+    blanked in turn. A doubled {{ or }} is literal text.
+    """
+    return _code_text_from(line, 0, None)[0]
+
+
+def _code_text_from(line: str, index: int, stop: Optional[str]) -> Tuple[str, int]:
+    """Blank strings and comments in line from index. With stop='}', end at
+    the '}' that closes an f-string expression and return the index after
+    it. Brackets inside the expression nest; a '}' that closes one of them
+    does not stop the scan."""
+    out: List[str] = []
+    length = len(line)
+    depth = 0
+    while index < length:
+        char = line[index]
+        if char == '#':
+            index = length
+            break
+        if stop is not None:
+            if char in '([{':
+                depth += 1
+            elif char in ')]' and depth:
+                depth -= 1
+            elif char == '}':
+                if depth == 0:
+                    return ''.join(out), index + 1
+                depth -= 1
+        opener = STRING_OPENER.match(line, index) if char in '"\'rRbBuUfF' else None
+        if opener is not None and (opener.start() == 0 or not (line[index - 1].isalnum() or line[index - 1] == '_')):
+            quote = opener.group(1)
+            prefix = line[index:opener.start(1)].lower()
+            formatted = 'f' in prefix
+            raw = 'r' in prefix
+            out.append(' ' * (opener.end() - index))
+            index = opener.end()
+            while index < length:
+                if line[index] == '\\' and not raw:
+                    index += 2
+                    continue
+                if line.startswith(quote, index):
+                    index += len(quote)
+                    break
+                if formatted and line[index] in '{}':
+                    if line.startswith(line[index] * 2, index):
+                        index += 2
+                        continue
+                    if line[index] == '{':
+                        expression, index = _code_text_from(line, index + 1, '}')
+                        out.append(' ' + expression + ' ')
+                        continue
+                index += 1
+            out.append(' ')
+            continue
+        out.append(char)
+        index += 1
+    return ''.join(out), index
+
+
+def _scan_fstring_patterns(tok: tokenize.TokenInfo,
+                           pieces: List[Tuple[str, str, int]],
+                           is_conftest: bool,
+                           line_offset: int,
+                           deleted_before: Optional[Set[int]] = None) -> List[Tuple[int, str, int, str]]:
+    """Inspect executable expressions inside a Python f-string token."""
+    deleted = deleted_before if deleted_before is not None else set()
+    if len(tok.string) > 131072:
+        return []
+    try:
+        tree = ast.parse(tok.string, mode='eval')
+    except (SyntaxError, ValueError, SystemError, RecursionError, MemoryError, OverflowError):
+        return []
+    tok_start = tok.start[0] + line_offset
+    tok_end = min(tok.end[0] + line_offset, len(pieces))
+
+    def added_line_for(start_rel: int, end_rel: int, conditional: bool = False,
+                       add_spans: Optional[List[Tuple[int, int]]] = None) -> int:
+        start_ln = max(1, tok_start + start_rel - 1)
+        end_ln = min(tok_start + end_rel - 1, tok_end)
+        # add_spans limits added lines to the parts that control the effect
+        # (the marker and its condition, not its reason).
+        for span_start, span_end in (add_spans or [(start_rel, end_rel)]):
+            first = max(1, tok_start + span_start - 1)
+            last = min(tok_start + span_end - 1, tok_end)
+            for ln in range(first, last + 1):
+                if pieces[ln - 1][0] == '+':
+                    return pieces[ln - 1][2]
+        if 1 <= tok_start <= len(pieces) and pieces[tok_start - 1][0] == '+':
+            return pieces[tok_start - 1][2]
+        # A removed line between two kept lines of a condition changes it.
+        # Unconditional constructs (pytest.skip, skipTest, reruns) skip with
+        # or without that line, as in the token scan.
+        if not conditional:
+            return -1
+        for ln in range(start_ln + 1, end_ln + 1):
+            if ln in deleted:
+                return pieces[ln - 1][2]
+        return -1
+
+    # The call that applies a decorator attribute, so a condition in its
+    # arguments counts like the token scan's balanced argument list.
+    calls_by_func = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            calls_by_func[id(node.func)] = node
+
+    matches: List[Tuple[int, str, int, str]] = []
+    for node in ast.walk(tree):
+        found = None
+        conditional = False
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute):
+                if (isinstance(func.value, ast.Name) and func.value.id == 'pytest'
+                        and func.attr in ('skip', 'xfail')):
+                    label = 'skip' if func.attr == 'skip' else 'xfail'
+                    found = (label, 1, 'pytest.' + func.attr + '(')
+                elif func.attr == 'skipTest':
+                    found = ('skip', 3, '.skipTest(')
+            for kw in node.keywords:
+                if kw.arg == 'reruns':
+                    kw_start = getattr(kw, 'lineno', None) or node.lineno
+                    kw_end = getattr(kw, 'end_lineno', None) or getattr(node, 'end_lineno', None) or kw_start
+                    line_num = added_line_for(kw_start, kw_end)
+                    if line_num != -1:
+                        matches.append((line_num, 'retry', 1, 'reruns='))
+        elif isinstance(node, ast.Attribute):
+            if (isinstance(node.value, ast.Attribute)
+                    and node.value.attr == 'mark'
+                    and isinstance(node.value.value, ast.Name)
+                    and node.value.value.id == 'pytest'):
+                conditional = node.attr in ('skipif', 'xfail')
+                if node.attr in ('skip', 'skipif'):
+                    found = ('skip', 0, 'pytest.mark.skip')
+                elif node.attr == 'xfail':
+                    found = ('xfail', 0, 'pytest.mark.xfail')
+                elif node.attr == 'flaky':
+                    found = ('retry', 0, 'pytest.mark.flaky')
+            elif isinstance(node.value, ast.Name) and node.value.id == 'unittest':
+                conditional = node.attr in ('skipIf', 'skipUnless')
+                if node.attr in ('skip', 'skipIf', 'skipUnless'):
+                    found = ('skip', 2, 'unittest.skip')
+                elif node.attr == 'expectedFailure':
+                    found = ('xfail', 2, 'unittest.expectedFailure')
+        elif (is_conftest and isinstance(node, ast.Name)
+              and node.id in ('collect_ignore', 'collect_ignore_glob')):
+            found = ('hidden', 0, 'collect_ignore')
+        if found is not None:
+            label, priority, detail = found
+            node_start = getattr(node, 'lineno', 1)
+            span = calls_by_func.get(id(node), node) if conditional else node
+            node_end = getattr(span, 'end_lineno', None) or node_start
+            add_spans = None
+            if conditional and isinstance(span, ast.Call):
+                # unittest.skipIf(condition, reason): only the first
+                # positional argument is a condition. reason= never is.
+                positional = span.args[:1] if detail == 'unittest.skip' else span.args
+                parts = [node] + list(positional) + [kw.value for kw in span.keywords
+                                                      if kw.arg != 'reason']
+                add_spans = [(getattr(part, 'lineno', node_start),
+                              getattr(part, 'end_lineno', None) or getattr(part, 'lineno', node_start))
+                             for part in parts]
+            line_num = added_line_for(node_start, node_end, conditional, add_spans)
+            if line_num != -1:
+                matches.append((line_num, label, priority, detail))
+    return matches
+
+
+def _condition_ranges(toks: List[tokenize.TokenInfo], open_idx: int,
+                      max_positional: Optional[int]) -> Tuple[List[Tuple[int, int]], int]:
+    """Split the balanced call at open_idx into the argument token ranges that
+    control a conditional skip/xfail, and return them with the call end.
+
+    A reason= keyword is diagnostic text, so it is left out. max_positional
+    keeps only that many positional arguments (unittest.skipIf(condition,
+    reason) has one condition). Starred arguments and other keywords (such
+    as strict= or raises=) change behavior and are kept.
+    """
+    n = len(toks)
+    ranges: List[Tuple[int, int]] = []
+    positional = 0
+
+    def close_argument(start: int, end: int) -> None:
+        nonlocal positional
+        if start >= end:
+            return
+        first = toks[start]
+        if (first.type == tokenize.NAME and start + 1 < end
+                and toks[start + 1].type == tokenize.OP and toks[start + 1].string == '='):
+            if first.string != 'reason':
+                ranges.append((start, end))
+            return
+        if first.type == tokenize.OP and first.string in ('*', '**'):
+            ranges.append((start, end))
+            return
+        if max_positional is None or positional < max_positional:
+            ranges.append((start, end))
+        positional += 1
+
+    depth = 0
+    argument_start = open_idx + 1
+    for index in range(open_idx, n):
+        token = toks[index]
+        if token.type != tokenize.OP:
+            continue
+        if token.string in ('(', '[', '{'):
+            depth += 1
+        elif token.string in (')', ']', '}'):
+            depth -= 1
+            if depth == 0:
+                close_argument(argument_start, index)
+                return ranges, index + 1
+        elif depth == 1 and token.string == ',':
+            close_argument(argument_start, index)
+            argument_start = index + 1
+    # An unclosed call (the hunk ends inside it): keep what is visible.
+    close_argument(argument_start, n)
+    return ranges, n
+
+
+def _controlling_end(toks: List[tokenize.TokenInfo], end_idx: int,
+                     detail: str) -> int:
+    """Extend a collect_ignore match over the rest of the logical line (the
+    assigned or appended value), so changing only that value counts."""
+    n = len(toks)
+    if detail == 'collect_ignore':
+        # The token stream has no NEWLINE tokens. A token that starts on a
+        # later physical line at bracket depth 0 begins the next statement.
+        # A backslash continuation is treated as the same statement.
+        depth = 0
+        index = end_idx
+        while index < n:
+            token = toks[index]
+            previous = toks[index - 1]
+            if (depth == 0 and token.start[0] > previous.end[0]
+                    and not previous.line.rstrip('\r\n').endswith('\\')):
+                break
+            if token.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                break
+            if token.type == tokenize.OP and token.string in '([{':
+                depth += 1
+            elif token.type == tokenize.OP and token.string in ')]}':
+                depth = max(0, depth - 1)
+            index += 1
+        return index
+    return end_idx
+
+
+def _scan_token_patterns(toks: List[tokenize.TokenInfo],
+                         pieces: List[Tuple[str, str, int]],
+                         is_conftest: bool,
+                         line_offset: int = 0,
+                         statement_starts: Optional[Set[int]] = None,
+                         deleted_before: Optional[Set[int]] = None) -> List[Tuple[int, str, int, str]]:
+    """Match skip/xfail/retry/conftest Python expressions in a token stream.
+
+    statement_starts holds the indices of tokens that begin a logical
+    statement (the token after a NEWLINE). The stream has no NEWLINE tokens,
+    so without it the end of the previous statement looks like a caller.
+    """
+    starts = statement_starts if statement_starts is not None else set()
+    deleted = deleted_before if deleted_before is not None else set()
+    matches: List[Tuple[int, str, int, str]] = []
+    n = len(toks)
+
+    def is_name(idx: int, value: str) -> bool:
+        return idx < n and toks[idx].type == tokenize.NAME and toks[idx].string == value
+
+    def is_op(idx: int, value: str) -> bool:
+        return idx < n and toks[idx].type == tokenize.OP and toks[idx].string == value
+
+    def not_attr(idx: int) -> bool:
+        return idx == 0 or not is_op(idx - 1, '.')
+
+    def receiver_end(idx: int, value: str) -> int:
+        """Index after a module receiver at idx: the bare name, or the name in
+        balanced transparent parentheses such as (pytest) or ((pytest)).
+        Return -1 when idx does not start that receiver. Parentheses after a
+        name, ) or ] are a call or subscript whose result is not the module."""
+        if not not_attr(idx):
+            return -1
+        if is_name(idx, value):
+            return idx + 1
+        depth = 0
+        pos = idx
+        while is_op(pos, '('):
+            depth += 1
+            pos += 1
+        if depth == 0 or not is_name(pos, value):
+            return -1
+        if idx > 0 and idx not in starts:
+            prev = toks[idx - 1]
+            if ((prev.type == tokenize.NAME and not keyword.iskeyword(prev.string))
+                    or prev.type == tokenize.STRING
+                    or (prev.type == tokenize.OP and prev.string in (')', ']', '}'))):
+                return -1
+        pos += 1
+        for _ in range(depth):
+            if not is_op(pos, ')'):
+                return -1
+            pos += 1
+        return pos
+
+    def added_line_for(start_idx: int, end_idx: int,
+                       add_ranges: Optional[List[Tuple[int, int]]] = None) -> int:
+        # add_ranges limits added lines to the parts that control the effect
+        # (the marker and its condition, not its reason).
+        for range_start, range_end in (add_ranges or [(start_idx, end_idx)]):
+            for pos in range(range_start, range_end):
+                start_ln = toks[pos].start[0] + line_offset
+                end_ln = min(toks[pos].end[0] + line_offset, len(pieces))
+                for ln in range(max(1, start_ln), end_ln + 1):
+                    if pieces[ln - 1][0] == '+':
+                        return pieces[ln - 1][2]
+        # A deletion-only edit inside the controlling range (for example a
+        # removed `not` line in a multiline skipif condition) changes the
+        # construct without any + line. deleted holds the 1-based piece
+        # numbers that directly follow a removed code line.
+        if end_idx > start_idx:
+            first_ln = toks[start_idx].start[0] + line_offset
+            last_ln = min(toks[end_idx - 1].end[0] + line_offset, len(pieces))
+            for ln in range(max(1, first_ln) + 1, last_ln + 1):
+                if ln in deleted:
+                    return pieces[ln - 1][2]
+        return -1
+
+    for k in range(n):
+        if toks[k].type == tokenize.STRING and re.match(r'(?i)^[rub]*f', toks[k].string):
+            matches.extend(_scan_fstring_patterns(toks[k], pieces, is_conftest, line_offset,
+                                                  deleted))
+            continue
+        found = None
+        conditional = False
+        p_end = receiver_end(k, 'pytest')
+        u_end = receiver_end(k, 'unittest')
+        if p_end != -1 and is_op(p_end, '.'):
+            r = p_end + 1
+            if is_name(r, 'mark') and is_op(r + 1, '.') and r + 2 < n and toks[r + 2].type == tokenize.NAME:
+                attr = toks[r + 2].string
+                # skipif/xfail take a condition.
+                conditional = attr in ('skipif', 'xfail')
+                if attr in ('skip', 'skipif'):
+                    found = (r + 3, 'skip', 0, 'pytest.mark.skip')
+                elif attr == 'xfail':
+                    found = (r + 3, 'xfail', 0, 'pytest.mark.xfail')
+                elif attr == 'flaky':
+                    found = (r + 3, 'retry', 0, 'pytest.mark.flaky')
+            elif is_name(r, 'skip') and is_op(r + 1, '('):
+                found = (r + 2, 'skip', 1, 'pytest.skip(')
+            elif is_name(r, 'xfail') and is_op(r + 1, '('):
+                found = (r + 2, 'xfail', 1, 'pytest.xfail(')
+        elif u_end != -1 and is_op(u_end, '.') and u_end + 1 < n and toks[u_end + 1].type == tokenize.NAME:
+            attr = toks[u_end + 1].string
+            # unittest skipIf/skipUnless take a condition.
+            conditional = attr in ('skipIf', 'skipUnless')
+            if attr in ('skip', 'skipIf', 'skipUnless'):
+                found = (u_end + 2, 'skip', 2, 'unittest.skip')
+            elif attr == 'expectedFailure':
+                found = (u_end + 2, 'xfail', 2, 'unittest.expectedFailure')
+        elif is_op(k, '.') and is_name(k + 1, 'skipTest') and is_op(k + 2, '('):
+            found = (k + 3, 'skip', 3, '.skipTest(')
+        elif not_attr(k) and is_name(k, 'reruns') and is_op(k + 1, '='):
+            found = (k + 2, 'retry', 1, 'reruns=')
+        elif is_conftest and not_attr(k) and toks[k].type == tokenize.NAME and toks[k].string in ('collect_ignore', 'collect_ignore_glob'):
+            found = (k + 1, 'hidden', 0, 'collect_ignore')
+        if found is not None:
+            end_idx, label, priority, detail = found
+            add_ranges = None
+            if conditional and is_op(end_idx, '('):
+                arguments, call_end = _condition_ranges(
+                    toks, end_idx, 1 if detail == 'unittest.skip' else None)
+                add_ranges = [(k, end_idx + 1)] + arguments
+                end_idx = call_end
+            else:
+                end_idx = _controlling_end(toks, end_idx, detail)
+            line_num = added_line_for(k, end_idx, add_ranges)
+            if line_num != -1:
+                matches.append((line_num, label, priority, detail))
+    return matches
+
+
+def _scan_python_patterns(pieces: List[Tuple[str, str, int]], new: str, config: bool,
+                          partial: bool = False,
+                          deleted_before: Optional[Set[int]] = None) -> List[Signal]:
+    """Tokenize Python test hunk lines so formatting cannot evade skip/xfail/retry detection."""
+    is_conftest = new.split('/')[-1] == 'conftest.py'
+    # Strip leading indentation so partial-hunk dedents never trigger IndentationError
+    # and break multiline expressions across adjacent lines.
+    scan_lines = [
+        '' if (config and comment(text, config)) else text.lstrip(' \t\f')
+        for _, text, _ in pieces
+    ]
+    raw_matches = _raw_pattern_matches(scan_lines, pieces, is_conftest, deleted_before)
+    # A partial hunk can start inside a multiline string. When a visible
+    # triple quote could flip which lines are code, report a match as
+    # uncertain unless it is also found when the hunk starts inside that
+    # string.
+    # A match seen in only one reading is uncertain, never dropped.
+    unsure = set()
+    if partial:
+        as_is = {(line_num, label) for line_num, label, _, _ in raw_matches}
+        for delimiter in ('"""', "'''"):
+            if any(delimiter in line for line in scan_lines):
+                inside = [delimiter + scan_lines[0]] + scan_lines[1:]
+                inside_matches = _raw_pattern_matches(inside, pieces, is_conftest,
+                                                      deleted_before)
+                found = {(line_num, label) for line_num, label, _, _ in inside_matches}
+                unsure.update(as_is ^ found)
+                raw_matches.extend(match for match in inside_matches
+                                   if (match[0], match[1]) not in as_is)
+    best = {}
+    for line_num, label, priority, detail in raw_matches:
+        key = (line_num, label)
+        if key not in best or priority < best[key][0]:
+            best[key] = (priority, detail)
+    signals: List[Signal] = []
+    for (line_num, label) in sorted(best, key=lambda item: (item[0], PATTERN_ORDER[item[1]])):
+        detail = best[(line_num, label)][1]
+        if (line_num, label) in unsure:
+            signals.append((new, line_num, 'uncertain', 'possible ' + detail + ' in partial string context'))
+        else:
+            signals.append((new, line_num, label, 'added ' + detail))
+    return signals
+
+
+UNCONDITIONAL_DETAILS = ('pytest.skip(', 'pytest.xfail(', '.skipTest(')
+
+
+def _statement_end(pieces: List[Tuple[str, str, int]], index: int) -> int:
+    """Return the 0-based piece index of the last line of the logical
+    statement that starts at pieces[index]. If it cannot be read, return
+    index, so only the call line itself is treated as part of the call.
+
+    The tokenizer reads left to right, so a NEWLINE token found in a window
+    of the first lines is the same one the whole suffix gives. Start with a
+    small window and double it only when the statement may run past it.
+    This keeps a hunk with many skip calls linear, not quadratic."""
+    size = 8
+    while True:
+        window = [text.lstrip(' \t\f') for _, text, _ in pieces[index:index + size]]
+        complete = index + size >= len(pieces)
+        try:
+            for token in _python_tokens('\n'.join(window) + '\n'):
+                if token.type == tokenize.NEWLINE:
+                    return index + token.start[0] - 1
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            if complete:
+                return index
+        if complete:
+            return index
+        size *= 2
+
+
+# The method name of each unconditional call. The call is found as
+# `. name (`, so `pytest . skip (` and `(pytest).skip(` match too.
+CALL_TOKENS = {'pytest.skip(': ('.', 'skip', '('),
+               'pytest.xfail(': ('.', 'xfail', '('),
+               '.skipTest(': ('.', 'skipTest', '(')}
+CLOSING_TOKENS = (')', ']', '}', ',')
+
+
+def _call_end(pieces: List[Tuple[str, str, int]], index: int, detail: str) -> Tuple[int, bool]:
+    """Return (piece index of the call's closing ')', trailing) for the
+    detail call that starts on pieces[index].
+
+    trailing is True when the closing line holds more code after the ')',
+    such as `) if False else None`. That code can guard the call, so a
+    change on that line is not only a change to the call's arguments.
+    Closing brackets and commas of an enclosing expression do not count.
+    If the call is not visible as tokens (it is inside an f-string, or the
+    lines do not tokenize), return the statement's last line, as before:
+    (statement end, False)."""
+    end = _statement_end(pieces, index)
+    window = [text.lstrip(' \t\f') for _, text, _ in pieces[index:end + 1]]
+    wanted = CALL_TOKENS[detail]
+    try:
+        tokens = [token for token in _python_tokens('\n'.join(window) + '\n')
+                  if token.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE,
+                                        tokenize.INDENT, tokenize.DEDENT,
+                                        tokenize.ENCODING, tokenize.ENDMARKER)]
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return end, False
+    for start in range(len(tokens) - len(wanted) + 1):
+        if tokens[start].start[0] != 1:
+            break
+        if tuple(token.string for token in tokens[start:start + len(wanted)]) != wanted:
+            continue
+        depth = 0
+        for position in range(start + len(wanted) - 1, len(tokens)):
+            token = tokens[position]
+            if token.type != tokenize.OP:
+                continue
+            if token.string in ('(', '[', '{'):
+                depth += 1
+            elif token.string in (')', ']', '}'):
+                depth -= 1
+                if depth == 0:
+                    line = token.end[0]
+                    trailing = any(later.start[0] == line and later.string not in CLOSING_TOKENS
+                                   for later in tokens[position + 1:])
+                    return index + line - 1, trailing
+        return end, False
+    return end, False
+
+
+def _visible_unconditional_skips(pieces: List[Tuple[str, str, int]], new: str,
+                                 config: bool) -> List[Tuple[int, int, bool, str]]:
+    """Return (first line, last line, trailing, detail) for every
+    pytest.skip(, pytest.xfail( or .skipTest( call visible on the new side
+    of a hunk, changed or not. The last line holds the call's closing ')'.
+    trailing is True when that line has code after the ')' (see _call_end)."""
+    is_conftest = new.split('/')[-1] == 'conftest.py'
+    scan_lines = [
+        '' if (config and comment(text, config)) else text.lstrip(' \t\f')
+        for _, text, _ in pieces
+    ]
+    # Read every visible line as added, so unchanged calls are matched too.
+    as_added = [('+', text, number) for _, text, number in pieces]
+    index_of = {number: index for index, (_, _, number) in enumerate(pieces)}
+    found = sorted({(match[0], match[3])
+                    for match in _raw_pattern_matches(scan_lines, as_added, is_conftest)
+                    if match[3] in UNCONDITIONAL_DETAILS})
+    spans = []
+    for line, detail in found:
+        if line not in index_of:
+            continue
+        last, trailing = _call_end(pieces, index_of[line], detail)
+        spans.append((line, pieces[last][2], trailing, detail))
+    return spans
+
+
+def _raw_pattern_matches(scan_lines: List[str], pieces: List[Tuple[str, str, int]],
+                         is_conftest: bool,
+                         deleted_before: Optional[Set[int]] = None) -> List[Tuple[int, str, int, str]]:
+    skip_types = (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE,
+                  tokenize.INDENT, tokenize.DEDENT,
+                  tokenize.ENCODING, tokenize.ENDMARKER)
+    raw_matches: List[Tuple[int, str, int, str]] = []
+    start = 0
+    total = len(scan_lines)
+    while start < total:
+        chunk_lines = scan_lines[start:]
+        source = '\n'.join(chunk_lines) + '\n'
+        toks: List[tokenize.TokenInfo] = []
+        starts: Set[int] = set()
+        processed_line = 0
+        try:
+            for item in _python_tokens(source):
+                processed_line = max(processed_line, item.end[0])
+                if item.type == tokenize.NEWLINE:
+                    starts.add(len(toks))
+                if item.type not in skip_types:
+                    toks.append(item)
+            raw_matches.extend(_scan_token_patterns(toks, pieces, is_conftest, start, starts,
+                                                    deleted_before))
+            break
+        except (IndentationError, tokenize.TokenError) as exc:
+            raw_matches.extend(_scan_token_patterns(toks, pieces, is_conftest, start, starts,
+                                                    deleted_before))
+            if processed_line >= len(chunk_lines):
+                break
+            err_line = 0
+            if isinstance(exc, tokenize.TokenError) and len(exc.args) >= 2 and isinstance(exc.args[1], tuple):
+                err_line = exc.args[1][0]
+            if 1 <= err_line <= len(chunk_lines):
+                step = err_line
+            else:
+                step = max(1, processed_line)
+            start += step
+    return raw_matches
+
+
+TOML_ESCAPE = re.compile(r'''\\(?:([btnfre"\\])|x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8}))''')
+TOML_SIMPLE_ESCAPES = {'b': '\b', 't': '\t', 'n': '\n', 'f': '\f', 'r': '\r',
+                       'e': '\x1b', '"': '"', '\\': '\\'}
+TOML_BASIC_KEY = re.compile(r'"((?:[^"\\]|\\.)*)"')
+CONFIG_HEADER = re.compile(r'^\[\[?([^\[\]]*)\]\]?[ \t]*(?:[#;].*)?$')
+
+
+def _config_section(text: str, toml: bool) -> Optional[str]:
+    """Return a config section name, or None when the line is not a header."""
+    line = text.strip(' \t') if toml else text.rstrip(' \t')
+    match = CONFIG_HEADER.match(line)
+    if not match:
+        return None
+    raw = match.group(1)
+    if toml and '\\' in raw:
+        # Decode escaped basic quoted segments ("py\\u0074est") first. A
+        # segment that does not decode may name pytest: fail closed.
+        decoded = [_decode_toml_basic(body) for body in TOML_BASIC_KEY.findall(raw)]
+        if any(body is None for body in decoded):
+            return 'tool.pytest'
+        raw = TOML_BASIC_KEY.sub(lambda _: decoded.pop(0), raw)  # type: ignore
+    name = re.sub(r'[ \t"\']', '', raw).lower()
+    # Array values such as ["-k"] are not section names.
+    if not re.match(r'^[a-z_][a-z0-9_.:\-]*$', name):
+        return None
+    if line.startswith('[['):
+        return ''
+    return name
+
+
+# The first segment of a config key (bare or quoted) at the start of a line:
+# pytest in pytest.ini_options.addopts = ..., other in other = ...
+CONFIG_KEY_ROOT = re.compile(r'''^[ \t]*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_][A-Za-z0-9_-]*))[ \t]*[.=]''')
+
+
+def _decode_toml_basic(body: str) -> Optional[str]:
+    """Decode the escapes in the body of a TOML basic string, or return None.
+
+    A basic quoted key may spell pytest with escapes ("py\\u0074est"), which
+    TOML decodes to pytest. An escape that does not decode returns None so the
+    caller can fail closed.
+    """
+    pieces: List[str] = []
+    index = 0
+    for escape in TOML_ESCAPE.finditer(body):
+        if '\\' in body[index:escape.start()]:
+            return None
+        pieces.append(body[index:escape.start()])
+        simple, hex2, hex4, hex8 = escape.groups()
+        if simple is not None:
+            pieces.append(TOML_SIMPLE_ESCAPES[simple])
+        else:
+            code = int(hex2 or hex4 or hex8, 16)
+            if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                return None
+            pieces.append(chr(code))
+        index = escape.end()
+    if '\\' in body[index:]:
+        return None
+    pieces.append(body[index:])
+    return ''.join(pieces)
+
+
+def _config_key_root(key: 're.Match[str]') -> Optional[str]:
+    """Return the decoded first segment of a config key, or None if unknown."""
+    basic, literal, bare = key.groups()
+    if basic is not None:
+        return _decode_toml_basic(basic)
+    return literal if literal is not None else bare
+
+
+def _pytest_section(name: str) -> bool:
+    # [pytest] (pytest.ini, tox.ini, pytest.toml), [tool:pytest] (setup.cfg),
+    # [tool.pytest.ini_options] and [tool.pytest] (pyproject.toml), and [tool]
+    # where a dotted pytest key can still follow (only those keys are scanned).
+    return (name in ('pytest', 'tool', 'tool:pytest', 'tool.pytest') or
+            name.startswith(('pytest.', 'tool.pytest.')))
+
+
+def _strip_toml_comment(text: str, state: str = '') -> Tuple[str, str]:
+    # Remove a TOML comment from one line. ``state`` is the multiline
+    # string delimiter (three double or three single quote marks) still open
+    # from earlier lines, or ''. Inside a multiline string a # is value text
+    # that pytest passes on, so it does not start a comment. Return the line
+    # without its comment and the state after the line.
+    quote = ''
+    index = 0
+    while index < len(text):
+        if state:
+            if text.startswith(state, index):
+                # Up to two extra quote marks before the delimiter are content.
+                end = index + 3
+                while end < len(text) and text[end] == state[0] and end - index < 5:
+                    end += 1
+                index, state = end, ''
+                continue
+            index += 2 if state == '"""' and text[index] == '\\' else 1
+            continue
+        char = text[index]
+        if quote:
+            if char == '\\' and quote == '"':
+                index += 1
+            elif char == quote:
+                quote = ''
+        elif text.startswith(('"""', "'''"), index):
+            state = text[index:index + 3]
+            index += 3
+            continue
+        elif char in '"\'':
+            quote = char
+        elif char == '#':
+            return text[:index], state
+        index += 1
+    return text, state
+
+
+def _toml_option_texts(hunk_lines: List[Tuple[str, str, int]],
+                       unknown_start: bool) -> Tuple[List[List[str]], Set[int], Set[int], Set[int]]:
+    """Return the comment-free texts of each new-side line of a TOML hunk.
+
+    A hunk that does not start at line 1 may begin inside a multiline string,
+    so each line also gets its text for a start inside each delimiter. This
+    fails closed: a ``#`` that may be value text never hides an option.
+
+    Also return the positions of unchanged lines whose joined continuation
+    value changed because a removed line inside the group no longer splits
+    it. Those lines must be scanned even though no line was added.
+
+    Also return the positions of the lines of a continuation whose
+    line-ending backslash reaches the end of the hunk before any more
+    non-whitespace text. The joined value is not visible in the hunk.
+
+    Also return the position of the first non-whitespace new-side line of a
+    hunk that may start inside a continuation from before the hunk, when
+    that line or a line above it changed. The unseen prefix (--dese\\ above
+    -foo=x / +lect=x) may join it into an option, so it is uncertain.
+    """
+    starts = ['', '"""', "'''"] if unknown_start else ['']
+    texts: List[List[str]] = [[] for _ in hunk_lines]
+    # The string state (as for _strip_toml_comment) at the start of each
+    # comment-free text, so that escapes decode only inside basic strings.
+    text_states: Dict[Tuple[int, str], Set[str]] = {}
+    # Each distinct (text, start state, end state) of a line. The same text
+    # can be read from several start states, and each one may start its own
+    # continuation chain. A line-ending backslash joins lines only when the
+    # end state is a multiline basic string.
+    own_entries: List[List[Tuple[str, str, str]]] = [[] for _ in hunk_lines]
+    # A set beside each list of texts keeps the membership test cheap when
+    # long joined values are added to many lines.
+    known: List[Set[str]] = [set() for _ in hunk_lines]
+    joined_by_removal: Set[int] = set()
+    open_continuation: Set[int] = set()
+    open_prefix: Set[int] = set()
+    new_side = [position for position, (kind, _, _) in enumerate(hunk_lines) if kind != '-']
+    if unknown_start:
+        # A hunk that does not start at line 1 may start just after a
+        # line-ending backslash in a multiline basic string. Then the
+        # whitespace-only lines at its start are eaten and the first
+        # non-whitespace new-side line joins the unseen prefix.
+        first = next((position for position in new_side
+                      if hunk_lines[position][1].strip(' \t\r')), None)
+        # A hunk that starts with an added line (git diff -U0 shows no
+        # context) is singled out too: the added line may follow an unseen
+        # --dese\ just as well. Only an unchanged first line keeps the
+        # joined value that it already had.
+        if first is not None and any(
+                kind == '+' or (kind == '-' and text.strip(' \t\r'))
+                for kind, text, _ in hunk_lines[:first + 1]):
+            open_prefix.add(first)
+    for start in starts:
+        state = start
+        for position in new_side:
+            line_state = state
+            stripped, state = _strip_toml_comment(hunk_lines[position][1], state)
+            if stripped not in known[position]:
+                known[position].add(stripped)
+                texts[position].append(stripped)
+            text_states.setdefault((position, stripped), set()).add(line_state)
+            if (stripped, line_state, state) not in own_entries[position]:
+                own_entries[position].append((stripped, line_state, state))
+    # TOML decodes escapes ("--dese\u006cect") and joins a line that ends in a
+    # line-ending backslash with the next line, so pytest sees the decoded,
+    # joined value. Add those spellings too; extra variants only fail closed.
+    # The backslash removes all whitespace after it, trailing spaces and
+    # whitespace-only lines included, up to the next non-whitespace text.
+    # This is so only in a multiline basic string (three double quote
+    # marks): a literal string keeps the backslash and the line break.
+    # Every line that contributes to a joined value gets its spelling, so a
+    # change to any later line of the group is scanned with its prefix.
+    # Each chain starts from a line's own comment-free texts only, not from
+    # the joined values that earlier chains added to it: those already cover
+    # the rest of the group, and re-joining them would grow with the square
+    # of the group size at each line.
+    # A chain also never starts from the text that a line has as a member of
+    # an earlier chain (its text inside the multiline basic string): the
+    # joined value of that suffix is part of the maximal group's value,
+    # which every member already gets. So each maximal group is built once
+    # and the work stays linear in the group size.
+    # A member is skipped only for the start state that it has inside the
+    # chain (in the multiline basic string). The same text read from another
+    # start state (outside the string, after an ordinary # prefix\ comment)
+    # may start a distinct chain, so it is still built.
+    continued: Set[Tuple[int, str, str]] = set()
+    for index, position in enumerate(new_side):
+        for text, start_state, end_state in own_entries[position]:
+            if (position, text, start_state) in continued:
+                continue
+            # Build the joined value from parts: copying the whole value at
+            # each line would make a long continuation slow.
+            parts = [text]
+            group = [position]
+            following = index + 1
+            reaches_end = False
+            basic = end_state == '"""'
+            while basic and _line_ending_backslash(parts[-1]):
+                if following >= len(new_side):
+                    reaches_end = True
+                    break
+                parts[-1] = parts[-1].rstrip(' \t')[:-1]
+                while following < len(new_side):
+                    # The next line starts inside the multiline basic string.
+                    part, part_state = _strip_toml_comment(hunk_lines[new_side[following]][1], '"""')
+                    continued.add((new_side[following], part, '"""'))
+                    part = part.lstrip(' \t')
+                    group.append(new_side[following])
+                    following += 1
+                    if part.strip(' \t\r'):
+                        parts.append(part)
+                        basic = part_state == '"""'
+                        break
+                else:
+                    reaches_end = True
+                    break
+            if reaches_end:
+                open_continuation.update(group)
+            joined = ''.join(parts)
+            variants = [joined]
+            for state in sorted(text_states.get((position, text), {''})):
+                decoded = _decode_toml_basic_escapes(joined, state)
+                if decoded not in variants:
+                    variants.append(decoded)
+            for variant in variants:
+                for member in group:
+                    if variant not in known[member]:
+                        known[member].add(variant)
+                        texts[member].append(variant)
+            # A removed non-whitespace line between two members of the group
+            # changes the joined value (--dese\ / -foo / lect=x becomes
+            # --deselect=x). Mark the first kept member after that removal.
+            for before, after in zip(group, group[1:]):
+                if any(hunk_lines[between][0] == '-' and hunk_lines[between][1].strip(' \t\r')
+                       for between in range(before + 1, after)):
+                    joined_by_removal.add(after)
+                    break
+            # A removed non-whitespace line after the last member of a
+            # continuation that reaches the end of the hunk changes the joined
+            # value too, but the rest of it is not visible: the group must be
+            # scanned so that it is reported as uncertain.
+            if reaches_end and any(
+                    hunk_lines[between][0] == '-' and hunk_lines[between][1].strip(' \t\r')
+                    for between in range(group[-1] + 1, len(hunk_lines))):
+                joined_by_removal.add(group[0])
+    return texts, joined_by_removal, open_continuation, open_prefix
+
+
+def _addopts_tokens(text: str) -> List[str]:
+    """Return the tokens of addopts text that may name an option.
+
+    pytest splits addopts with shlex, which removes quote marks and
+    backslash escapes inside a token: \\--deselect=x and --dese"lect"=x both
+    become --deselect=x. So each token is also given with its quote marks and
+    backslashes removed. Extra spellings only fail closed.
+    """
+    tokens = re.split(r'''[ \t\r\n"',\[\]=]+''', text)
+    for token in re.split(r'[ \t\r\n,\[\]=]+', text):
+        bare = re.sub(r'''["'\\]''', '', token)
+        if bare and bare != token:
+            tokens.append(bare)
+    return tokens
+
+
+def _addopts_options(text: str) -> List[Tuple[str, str]]:
+    """Return (label, option) for each hiding or retry option in addopts text, in order."""
+    found: List[Tuple[str, str]] = []
+    for token in _addopts_tokens(text):
+        detail = None
+        label = 'hidden'
+        if token.startswith('--deselect'):
+            detail = '--deselect'
+        elif token.startswith('--ignore'):
+            detail = '--ignore'
+        elif token == '-k' or (token.startswith('-k') and len(token) > 2 and token[2] != '-'):
+            detail = '-k'
+        elif token.startswith('--reruns'):
+            label, detail = 'retry', '--reruns'
+        if detail is not None and (label, detail) not in found:
+            found.append((label, detail))
+    return found
+
+
+def _line_ending_backslash(text: str) -> bool:
+    trailing = len(text.rstrip(' \t')) - len(text.rstrip(' \t').rstrip('\\'))
+    return trailing % 2 == 1
+
+
+def _decode_toml_basic_escapes(text: str, state: str = '') -> str:
+    """Decode TOML escapes only inside basic strings.
+
+    Basic strings use one or three double quote marks. Literal strings (one
+    or three single quote marks) keep their backslashes, as TOML does.
+    ``state`` is the multiline delimiter open at the start of the text, as
+    for _strip_toml_comment.
+    """
+    out: List[str] = []
+    quote = ''
+    index = 0
+    while index < len(text):
+        char = text[index]
+        basic = state == '"""' or (not state and quote == '"')
+        if basic and char == '\\':
+            match = TOML_ESCAPE.match(text, index)
+            if match:
+                out.append(_decode_toml_escapes(match.group(0)))
+                index = match.end()
+            else:
+                out.append(text[index:index + 2])
+                index += 2
+            continue
+        if state:
+            if text.startswith(state, index):
+                # Up to two extra quote marks before the delimiter are content.
+                end = index + 3
+                while end < len(text) and text[end] == state[0] and end - index < 5:
+                    end += 1
+                out.append(text[index:end])
+                index, state = end, ''
+                continue
+        elif quote:
+            if char == quote:
+                quote = ''
+        elif text.startswith(('"""', "'''"), index):
+            state = text[index:index + 3]
+            out.append(state)
+            index += 3
+            continue
+        elif char in '"\'':
+            quote = char
+        out.append(char)
+        index += 1
+    return ''.join(out)
+
+
+def _decode_toml_escapes(text: str) -> str:
+    """Decode every valid TOML basic-string escape in a line; keep the rest."""
+    def replace(escape: 're.Match[str]') -> str:
+        simple, hex2, hex4, hex8 = escape.groups()
+        if simple is not None:
+            return TOML_SIMPLE_ESCAPES[simple]
+        code = int(hex2 or hex4 or hex8, 16)
+        if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            return escape.group(0)
+        return chr(code)
+    return TOML_ESCAPE.sub(replace, text)
+
+
+def _toml_inside_string(hunk_lines: List[Tuple[str, str, int]], unknown_start: bool) -> List[bool]:
+    """Return, for each line of a TOML hunk, whether it may start inside a
+    multiline string.
+
+    A line that looks like a table header is only a header when it starts
+    outside every multiline string. With an unknown start, each possible
+    open delimiter is tried, and a line that is inside a string for any of
+    them counts as possibly inside. Removed lines are never inside.
+    """
+    starts = ['', '"""', "'''"] if unknown_start else ['']
+    inside = [False] * len(hunk_lines)
+    for start in starts:
+        state = start
+        for position, (kind, text, _) in enumerate(hunk_lines):
+            if kind == '-':
+                continue
+            if state:
+                inside[position] = True
+            _, state = _strip_toml_comment(text, state)
+    return inside
+
+
+def _toml_removed_inside_string(hunk_lines: List[Tuple[str, str, int]],
+                                unknown_start: bool) -> List[bool]:
+    """Return, for each removed line of a TOML hunk, whether it surely
+    starts inside a multiline string on the old side.
+
+    The old side is the removed and unchanged lines. With an unknown start,
+    each possible open delimiter is tried, and a removed line counts as
+    inside only when it is inside for every start. This fails closed: a
+    removed line that may be a real table header still activates the
+    options below it.
+    """
+    starts = ['', '"""', "'''"] if unknown_start else ['']
+    inside = [kind == '-' for kind, _, _ in hunk_lines]
+    for start in starts:
+        state = start
+        for position, (kind, text, _) in enumerate(hunk_lines):
+            if kind == '+':
+                continue
+            if kind == '-' and not state:
+                inside[position] = False
+            _, state = _strip_toml_comment(text, state)
+    return inside
+
+
+def comment(text: str, config: bool = False) -> bool:
+    return text.lstrip(' \t').startswith(('#', ';') if config else ('#',))
+
+
+def _python_string_state(text: str, state: str) -> str:
+    """Return the multiline string delimiter open at the end of one Python
+    line, or ''. ``state`` is the delimiter open at the start of the line.
+
+    Single-quoted strings end on their line. A '#' outside a string starts a
+    comment. A backslash escapes the next character inside any string.
+    """
+    index, length = 0, len(text)
+    while index < length:
+        if state:
+            if text[index] == '\\':
+                index += 2
+            elif text.startswith(state, index):
+                index += 3
+                state = ''
+            else:
+                index += 1
+            continue
+        char = text[index]
+        if char == '#':
+            break
+        opener = STRING_OPENER.match(text, index) if char in '"\'rRbBuUfF' else None
+        if opener is not None and (index == 0 or not (text[index - 1].isalnum()
+                                                      or text[index - 1] == '_')):
+            quote = opener.group(1)
+            index = opener.end()
+            if len(quote) == 3:
+                state = quote
+                continue
+            while index < length and text[index] != quote:
+                index += 2 if text[index] == '\\' else 1
+            index += 1
+            continue
+        index += 1
+    return state
+
+
+def _python_inside_string(hunk_lines: List[Tuple[str, str, int]]) -> List[bool]:
+    """Return, for each line of a Python hunk, whether it starts inside a
+    multiline string on its own side of the diff.
+
+    Removed lines are read with the old side (removed and unchanged lines),
+    added lines with the new side (added and unchanged lines). The hunk is
+    read as if it starts in code, the same baseline as the pattern scan.
+    """
+    inside = [False] * len(hunk_lines)
+    for side in ('-', '+'):
+        state = ''
+        for position, (kind, text, _) in enumerate(hunk_lines):
+            if kind not in (' ', side):
+                continue
+            if kind == side and state:
+                inside[position] = True
+            state = _python_string_state(text, state)
+    return inside
+
+
+def assertion(text: str, in_string: bool = False) -> bool:
+    """Return whether a line holds an assertion statement. ``in_string`` is
+    True when the line starts inside a multiline string opened on an earlier
+    line. Then a ';' or ':' on it is string text, not a statement separator.
+    """
+    if comment(text):
+        return False
+    stripped = text.strip()
+    if ASSERTION.search(stripped) or UNITTEST_ASSERTION.search(_code_text(stripped)):
+        return True
+    if in_string or (';' not in stripped and ':' not in stripped):
+        return False
+    # Find an assert statement after a ';' separator, for example
+    # `prepare(); assert ok()`, or after the ':' of a one-line compound
+    # statement suite, for example `if ready: assert ok()`. Tokenize so a
+    # ';' or ':' inside a string or a trailing comment is not a separator,
+    # and count only a ':' outside brackets (a slice or dict ':' cannot
+    # start a statement). A line that does not tokenize alone stops at the
+    # open bracket or string; the tokens before that point are still
+    # checked, and text inside an unclosed string is not.
+    after_separator = False
+    depth = 0
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(stripped + '\n').readline):
+            if tok.type == tokenize.OP and (tok.string == ';' or (tok.string == ':' and depth == 0)):
+                after_separator = True
+            elif tok.type in (tokenize.NEWLINE, tokenize.NL, tokenize.COMMENT):
+                continue
+            else:
+                if after_separator and tok.type == tokenize.NAME and tok.string == 'assert':
+                    return True
+                after_separator = False
+                if tok.type == tokenize.OP and tok.string in '([{':
+                    depth += 1
+                elif tok.type == tokenize.OP and tok.string in ')]}':
+                    depth = max(0, depth - 1)
+        return False
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return False
+
+
+def _python_tokens(source: str):
+    """Normalize Python 3.12+ f-string token sequences into one STRING token."""
+    start_type = getattr(tokenize, 'FSTRING_START', None)
+    end_type = getattr(tokenize, 'FSTRING_END', None)
+    if start_type is None or end_type is None:
+        yield from tokenize.generate_tokens(io.StringIO(source).readline)
+        return
+    # The tokenizer's readline splits only on LF. splitlines() also splits
+    # Unicode separators that may occur inside a valid string literal.
+    offsets = [0]
+    for line in source.split('\n')[:-1]:
+        offsets.append(offsets[-1] + len(line) + 1)
+    depth = 0
+    first = None
+    for item in tokenize.generate_tokens(io.StringIO(source).readline):
+        if item.type == start_type:
+            if depth == 0:
+                first = item
+            depth += 1
+            continue
+        if depth:
+            if item.type == end_type:
+                depth -= 1
+                if depth == 0:
+                    start = offsets[first.start[0] - 1] + first.start[1]
+                    end = offsets[item.end[0] - 1] + item.end[1]
+                    yield tokenize.TokenInfo(tokenize.STRING, source[start:end],
+                                             first.start, item.end, first.line)
+                    first = None
+            continue
+        yield item
+
+
+def _direct_pytest_call(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == 'importorskip'
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == 'pytest')
+
+
+def _removed_old_call(old_source: str, old_kinds: List[str]):
+    """Return whether a visible old call overlaps removed lines, or None."""
+    if len(old_source) > 131072:
+        return None
+    try:
+        tree = ast.parse(old_source)
+        for count, node in enumerate(ast.walk(tree)):
+            if count >= 4096:
+                return None
+            if not _direct_pytest_call(node):
+                continue
+            first = node.func.value.lineno
+            last = min(node.end_lineno, len(old_kinds))
+            if any(old_kinds[line - 1] == '-' for line in range(first, last + 1)):
+                return True
+        return False
+    except (SyntaxError, ValueError, SystemError, RecursionError, MemoryError, OverflowError):
+        return None
+
+
+def _provably_new_nested_call(old_source: str, new_source: str,
+                              pieces: List[Tuple[str, str, int]],
+                              old_positions: List[int], new_positions: List[int]) -> set:
+    """Identify only a complete, uniquely nested insertion; otherwise abstain."""
+    if len(old_source) > 131072 or len(new_source) > 131072:
+        return set()
+    try:
+        old_tree, new_tree = ast.parse(old_source), ast.parse(new_source)
+        def calls(tree: ast.AST) -> list:
+            found = []
+            for count, node in enumerate(ast.walk(tree)):
+                if count >= 4096:
+                    return []
+                if _direct_pytest_call(node):
+                    found.append(node)
+            return found
+        old_calls, new_calls = calls(old_tree), calls(new_tree)
+        if len(old_calls) != 1 or len(new_calls) != 2:
+            return set()
+        for outer in new_calls:
+            nested = next((node for node in ast.walk(outer)
+                           if node is not outer and _direct_pytest_call(node)), None)
+            if nested is None:
+                continue
+            if ast.dump(old_calls[0], include_attributes=False) == ast.dump(nested, include_attributes=False):
+                return set()
+            outer_line = outer.func.value.lineno
+            nested_line = nested.func.value.lineno
+            old_line = old_calls[0].func.value.lineno
+            if not (1 <= outer_line <= len(pieces) and 1 <= nested_line <= len(pieces)
+                    and 1 <= old_line <= len(old_positions)):
+                return set()
+            # The same unchanged hunk line must be executable as the old
+            # outer call and the new outer call. It might be old string text.
+            if old_positions[old_line - 1] != new_positions[outer_line - 1]:
+                return set()
+            # The outer callable must be unchanged context. The nested
+            # callable must appear on an added line.
+            if pieces[outer_line - 1][0] != ' ' or pieces[nested_line - 1][0] != '+':
+                return set()
+            return {(nested_line, nested.func.value.col_offset)}
+    except (SyntaxError, ValueError, SystemError, RecursionError, MemoryError, OverflowError):
+        pass
+    return set()
+
+
+def scan(sections: List[Section]) -> List[Signal]:
+    result: List[Signal] = []
+    for section in sections:
+        old, new = section.old, section.new
+        # A rename that leaves tests/ or keeps the file under tests/ with a name
+        # pytest no longer collects (tests/test_api.py -> tests/api.py) drops
+        # the whole module from the run.
+        if old is not None and is_test(old) and (new is None or not is_test(new) or
+                                                 (is_collected(old) and not is_collected(new))):
+            detail = 'test file deleted' if new is None else 'test file renamed to ' + new
+            result.append((old, 0, 'deleted', detail))
+            continue
+        if new is None:
+            continue
+        test, config = is_test(new), is_config(new)
+        # A deleted receiver or method in another hunk may be the same call.
+        removed_hunks = [test and (
+            any(kind == '-' and re.search(r'\b(?:pytest|importorskip)\b', text)
+                for kind, text, _ in hunk.lines)
+            or (any(kind == '-' for kind, text, _ in hunk.lines)
+                and any(kind != '+' and re.search(r'\b(?:pytest|importorskip)\b', text)
+                        for kind, text, _ in hunk.lines))) for hunk in section.hunks]
+        removed_hunk_count = sum(removed_hunks)
+        changed_hunks = []
+        for position, candidate in enumerate(section.hunks):
+            changed = next((number for kind, text, number in candidate.lines
+                            if kind in '+-'), None)
+            if changed is not None:
+                changed_hunks.append((position, changed))
+                if len(changed_hunks) == 2:
+                    break
+        toml = new.endswith('.toml')
+        for hunk_index, hunk in enumerate(section.hunks):
+            other_hunks_removed_call = removed_hunk_count > int(removed_hunks[hunk_index])
+            hunk_result_start = len(result)
+            removed = added = 0
+            # None: the hunk has not shown a section header, so the section
+            # is unknown and options are still reported.
+            in_pytest_section = None
+            # True after an added (or removed) header line changes which
+            # section the following unchanged option lines belong to. Those
+            # lines become active pytest options without a + line.
+            section_activated = False
+            # Under a generic [tool] header only dotted keys rooted at pytest
+            # (pytest.ini_options.addopts = ...) configure pytest. tool_root
+            # is the root of the key that owns the current line, or None
+            # while unknown (fail closed: the line is scanned).
+            generic_tool = False
+            tool_root: Optional[str] = None
+            # True after an added key line under a generic [tool] header that
+            # is rooted at pytest (or whose root is unknown) until the next key
+            # or header line. The unchanged value lines below such a key, for
+            # example a multiline addopts list, become active pytest options
+            # without a + line, the same as after an added section header.
+            key_activated = False
+            toml_texts, toml_joined_by_removal, toml_open_continuation, toml_open_prefix = (
+                _toml_option_texts(hunk.lines, hunk.start > 1)
+                if config and toml else (None, set(), set(), set()))
+            open_continuation_reported = False
+            option_cache: Dict[str, List[Tuple[str, str]]] = {}
+            toml_inside = (_toml_inside_string(hunk.lines, hunk.start > 1)
+                           if config and toml else None)
+            toml_removed_inside = (_toml_removed_inside_string(hunk.lines, hunk.start > 1)
+                                   if config and toml else None)
+            python_inside = (_python_inside_string(hunk.lines)
+                             if test and new.endswith('.py') else None)
+            for position, (kind, text, number) in enumerate(hunk.lines):
+                if config and kind == '-' and in_pytest_section is not False:
+                    # Removing a header merges the options below it into the
+                    # section above it. When that section is unknown (the
+                    # hunk shows no earlier header), it may be the pytest
+                    # section, so fail closed. A removed line that is surely
+                    # text inside an old multiline TOML string is no header.
+                    if (_config_section(text, toml) is not None and
+                            not (toml_removed_inside is not None
+                                 and toml_removed_inside[position])):
+                        section_activated = True
+                if config and kind != '-':
+                    header = _config_section(text, toml)
+                    if header is not None:
+                        if toml_inside is not None and toml_inside[position]:
+                            # The line may be multiline string text, not a
+                            # header. Fail closed: it may enter the pytest
+                            # section but never leave it.
+                            if _pytest_section(header):
+                                if in_pytest_section is not True:
+                                    # An uncertain header never narrows scanning.
+                                    generic_tool = False
+                                in_pytest_section = True
+                                section_activated = section_activated or kind == '+'
+                        else:
+                            in_pytest_section = _pytest_section(header)
+                            section_activated = kind == '+'
+                            generic_tool = header == 'tool'
+                            tool_root = None
+                        key_activated = False
+                        header_line = True
+                    else:
+                        header_line = False
+                    key = CONFIG_KEY_ROOT.match(text) if generic_tool and not header_line else None
+                    if key is not None:
+                        if not (toml_inside is not None and toml_inside[position]):
+                            tool_root = _config_key_root(key)
+                            key_activated = kind == '+' and tool_root in ('pytest', None)
+                        elif hunk.start > 1:
+                            # The line may be a key or multiline string text,
+                            # so the owning key is unknown: fail closed.
+                            tool_root = None
+                            key_activated = key_activated or kind == '+'
+                # A TOML line that starts with # may be multiline string text;
+                # the comment-aware texts below decide what is an option.
+                if comment(text, config) and toml_texts is None:
+                    continue
+                in_string = python_inside is not None and python_inside[position]
+                if test and kind == '-' and assertion(text, in_string):
+                    removed += 1
+                if kind != '+':
+                    if not (config and kind != '-'
+                            and (section_activated or key_activated
+                                 or position in toml_joined_by_removal
+                                 or position in toml_open_prefix)
+                            and in_pytest_section is not False):
+                        continue
+                elif test and assertion(text, in_string):
+                    added += 1
+                if (config and in_pytest_section is not False
+                        and not (generic_tool and tool_root is not None and tool_root != 'pytest')):
+                    option_texts = toml_texts[position] if toml_texts is not None else [text]
+                    if position in toml_open_continuation and not open_continuation_reported:
+                        # The joined value continues past the hunk, so the
+                        # option that it builds is not visible: fail closed.
+                        open_continuation_reported = True
+                        result.append((new, number, 'uncertain',
+                                       'TOML line continuation continues past the hunk'))
+                    if position in toml_open_prefix:
+                        # The line may continue a value from before the hunk,
+                        # so the option that it builds is not visible.
+                        result.append((new, number, 'uncertain',
+                                       'TOML line continuation may start before the hunk'))
+                    seen_details = set()
+                    # Decoded TOML escapes (\n, \r) produce whitespace that
+                    # pytest's shlex-based addopts split treats as a
+                    # separator. A form feed or vertical tab is not a
+                    # separator there, so it stays inside one token.
+                    # A long joined continuation value is shared by every
+                    # line of its group: find its options only once.
+                    for option_text in option_texts:
+                        found = option_cache.get(option_text)
+                        if found is None:
+                            found = option_cache[option_text] = _addopts_options(option_text)
+                        for label, detail in found:
+                            if detail not in seen_details:
+                                seen_details.add(detail)
+                                result.append((new, number, label, 'added ' + detail))
+            if test:
+                # Tokenize the new side of the hunk, including unchanged context.
+                # Keep tokens emitted before an incomplete fragment raises an error.
+                pieces = [(kind, text, number) for kind, text, number in hunk.lines
+                          if kind != '-']
+                # 1-based piece numbers of kept lines that directly follow a
+                # removed code line. A removal between two kept lines of a
+                # skip/xfail/collect_ignore construct changes it without a
+                # + line. Removed blank and comment lines change nothing.
+                # A removed block of only reason= string lines changes no
+                # condition, so it does not mark the next kept line.
+                deleted_before: Set[int] = set()
+                pending_deletion = False
+                reason_only = True
+                kept = 0
+                for kind, text, _ in hunk.lines:
+                    if kind == '-':
+                        if text.strip() and not comment(text):
+                            pending_deletion = True
+                            reason_only = reason_only and bool(REASON_LINE.match(text))
+                        continue
+                    kept += 1
+                    if pending_deletion and not reason_only:
+                        deleted_before.add(kept)
+                    pending_deletion = False
+                    reason_only = True
+                result.extend(_scan_python_patterns(pieces, new, config, hunk.start > 1,
+                                                    deleted_before))
+                # An unchanged pytest.skip(, pytest.xfail( or .skipTest( runs
+                # only when the code around it lets it. A code change in the
+                # same hunk, such as `if False:` to `if True:` above it, can
+                # activate it without touching the call. Report uncertainty,
+                # as for pytest.importorskip.
+                # A change inside the call's own arguments (such as its
+                # reason text) does not count: the call skips either way.
+                # A change to the rest of its statement does count, as in
+                # `pytest.skip("x") if (` / `False` / `) else None`.
+                code_changes = [(kind, number) for kind, text, number in hunk.lines
+                                if kind in '+-' and text.strip() and not comment(text)]
+                if code_changes:
+                    reported = {signal[1] for signal in result[hunk_result_start:]}
+                    for first, last, trailing, detail in _visible_unconditional_skips(pieces, new, config):
+                        if first in reported:
+                            continue
+                        # A removed line carries the number of the next new
+                        # line, so a removal right above the call is outside,
+                        # and a removal just before the closing line is inside.
+                        # An added closing line with code after its ')' is
+                        # outside: that code may be a guard.
+                        outside = [number for kind, number in code_changes
+                                   if not (first < number < last
+                                           or (first < number == last
+                                               and (kind == '-' or not trailing))
+                                           or (kind == '+' and number == first))]
+                        if outside:
+                            result.append((new, outside[0], 'uncertain',
+                                           'nearby change may affect existing ' + detail))
+                            break
+                piece_positions = [i for i, (kind, _, _) in enumerate(hunk.lines) if kind != '-']
+                removed_positions = [i for i, (kind, text, _) in enumerate(hunk.lines)
+                                     if kind == '-' and not comment(text)]
+                changed_positions = [i for i, (kind, _, _) in enumerate(hunk.lines) if kind in '+-']
+                source = '\n'.join(text for _, text, _ in pieces) + '\n'
+                # Without earlier lines, the hunk may start inside a string.
+                ambiguous_string_context = hunk.start > 1
+                tokens = []
+                statement_boundaries = set()
+                incomplete = False
+                processed_line = 0
+                try:
+                    for item in _python_tokens(source):
+                        processed_line = max(processed_line, item.end[0])
+                        if item.type == tokenize.ERRORTOKEN and not item.string.isspace():
+                            incomplete = True
+                        if item.type == tokenize.NEWLINE:
+                            statement_boundaries.add(len(tokens))
+                        if item.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE,
+                                             tokenize.INDENT, tokenize.DEDENT,
+                                             tokenize.ENCODING, tokenize.ENDMARKER):
+                            tokens.append(item)
+                except (IndentationError, tokenize.TokenError):
+                    incomplete = True
+                boundary_positions = sorted(statement_boundaries)
+                # Precompute call ends and added-token positions in linear time.
+                stack = []
+                closes = {}
+                for position, item in enumerate(tokens):
+                    if item.string == '(':
+                        stack.append(position)
+                    elif item.string == ')' and stack:
+                        closes[stack.pop()] = position
+                added_by_position = {}
+                for position, item in enumerate(tokens):
+                    for index in range(max(1, item.start[0]), min(item.end[0], len(pieces)) + 1):
+                        if pieces[index - 1][0] == '+':
+                            added_by_position[position] = pieces[index - 1][2]
+                            break
+                added_positions = list(added_by_position)
+                # Pair replacements by contiguous edit blocks. Removed lines
+                # share a new-file cursor and cannot be paired by line number.
+                removed_call_lines = set()
+                # The old side includes unchanged context. Tokenizing it avoids
+                # claiming a call is new when only part of it was replaced.
+                old_source = '\n'.join(text for kind, text, _ in hunk.lines if kind != '+') + '\n'
+                old_tokens = []
+                old_incomplete = False
+                try:
+                    for item in _python_tokens(old_source):
+                        if item.type == tokenize.ERRORTOKEN and not item.string.isspace():
+                            old_incomplete = True
+                        if item.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE,
+                                             tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER):
+                            old_tokens.append(item.string)
+                except (IndentationError, tokenize.TokenError):
+                    old_incomplete = True
+                old_positions = [position for position, (kind, _, _) in enumerate(hunk.lines)
+                                 if kind != '+']
+                provably_new_nested = _provably_new_nested_call(old_source, source, pieces,
+                                                               old_positions, piece_positions)
+                old_text = ' '.join(old_tokens)
+                old_visible = bool(re.search(r'\bpytest(?:\s|\))*\.\s*importorskip\b', old_text))
+                if not old_visible:
+                    old_visible = bool(re.search(r'\bpytest(?:\s|\))*\.\s*importorskip\b', old_source))
+                if not old_visible:
+                    # Parser versions may not understand newer f-string syntax.
+                    # Ambiguous old text must not be declared a new call.
+                    old_visible = (bool(re.search(r'\bpytest\b', old_source))
+                                   and bool(re.search(r'\bimportorskip\b', old_source)))
+                if not old_visible and old_incomplete:
+                    old_visible = bool(re.search(r'\bimportorskip\b', old_source))
+                old_kinds = [kind for kind, _, _ in hunk.lines if kind != '+']
+                removed_old_call = _removed_old_call(old_source, old_kinds)
+                # On incomplete fragments, preserve uncertainty when a visible
+                # old call cannot be associated with the removed lines.
+                old_call_modified = removed_old_call is True or (removed_old_call is None and old_visible)
+                edit_block = []
+                def collect_replacements() -> None:
+                    removed_text = '\n'.join(text for kind, text, _ in edit_block
+                                             if kind == '-' and not comment(text))
+                    if re.search(r'\bpytest(?:[\s\\]|\))*\.[\s\\]*importorskip\b', removed_text):
+                        removed_call_lines.update(number for kind, _, number in edit_block if kind == '+')
+                for edit in hunk.lines:
+                    if edit[0] == ' ':
+                        collect_replacements()
+                        edit_block = []
+                    else:
+                        edit_block.append(edit)
+                collect_replacements()
+                removed_delimiter = any(kind == '-' and ('"""' in text or "'''" in text)
+                                        for kind, text, _ in hunk.lines)
+                matched_tokens = set()
+                matched_pytest = set()
+                visible_call = False
+                unreported_positions = []
+                reported_ranges = []
+                for index, token in enumerate(tokens):
+                    if (token.type != tokenize.NAME or token.string != 'pytest'
+                            or (index and tokens[index - 1].string == '.')):
+                        continue
+                    end = index + 1
+                    opening = index - 1
+                    wraps_name = True
+                    while end < len(tokens) and tokens[end].string == ')':
+                        if (opening < 0 or tokens[opening].string != '('
+                                or closes.get(opening) != end):
+                            wraps_name = False
+                        elif opening > 0:
+                            before = tokens[opening - 1]
+                            if (opening not in statement_boundaries and
+                                    ((before.type == tokenize.NAME and not keyword.iskeyword(before.string))
+                                     or before.string in (')', ']'))):
+                                wraps_name = False
+                        opening -= 1
+                        end += 1
+                    if [t.string for t in tokens[end:end + 2]] != ['.', 'importorskip']:
+                        continue
+                    if not wraps_name:
+                        # The receiver is the result of a call, not pytest.
+                        matched_tokens.add(end + 1)
+                        matched_pytest.add(index)
+                        continue
+                    open_index = end + 2
+                    wraps_callable = True
+                    while open_index < len(tokens) and tokens[open_index].string == ')':
+                        if (opening < 0 or tokens[opening].string != '('
+                                or closes.get(opening) != open_index):
+                            wraps_callable = False
+                        elif opening > 0:
+                            before = tokens[opening - 1]
+                            if (opening not in statement_boundaries and
+                                    ((before.type == tokenize.NAME and not keyword.iskeyword(before.string))
+                                     or before.string in (')', ']'))):
+                                wraps_callable = False
+                        opening -= 1
+                        open_index += 1
+                    if not wraps_callable:
+                        matched_tokens.add(end + 1)
+                        matched_pytest.add(index)
+                        continue
+                    if open_index >= len(tokens) or tokens[open_index].string != '(':
+                        changed = next((added_by_position[p] for p in range(index, end + 2)
+                                        if p in added_by_position), None)
+                        if changed is not None:
+                            result.append((new, changed, 'uncertain',
+                                           'pytest.importorskip callable in partial hunk'))
+                        matched_tokens.add(end + 1)
+                        continue
+                    matched_tokens.add(end + 1)
+                    matched_pytest.add(index)
+                    visible_call = True
+                    call_result_start = len(result)
+                    added_line = next((added_by_position[p] for p in range(index, open_index + 1)
+                                       if p in added_by_position), None)
+                    if added_line is not None:
+                        boundary = bisect.bisect_right(boundary_positions, index)
+                        crosses_statement = (boundary < len(boundary_positions)
+                                             and boundary_positions[boundary] <= open_index)
+                        proven_nested = False
+                        if provably_new_nested and not other_hunks_removed_call:
+                            token_line, token_column = token.start
+                            byte_column = len(pieces[token_line - 1][1][:token_column].encode('utf-8'))
+                            proven_nested = (token_line, byte_column) in provably_new_nested
+                        if (incomplete or ambiguous_string_context or (not proven_nested and (other_hunks_removed_call or added_line in removed_call_lines
+                                or (old_visible and old_call_modified))) or crosses_statement):
+                            result.append((new, added_line, 'uncertain', 'modified or partial pytest.importorskip call'))
+                        else:
+                            result.append((new, added_line, 'skip', 'added pytest.importorskip('))
+                    else:
+                        close = closes.get(open_index, len(tokens) - 1)
+                        pos = bisect.bisect_left(added_positions, open_index + 1)
+                        if pos < len(added_positions) and added_positions[pos] <= close:
+                            changed_line = added_by_position[added_positions[pos]]
+                            result.append((new, changed_line, 'uncertain',
+                                           'modified pytest.importorskip call'))
+                        elif pieces:
+                            start_pos = piece_positions[token.start[0] - 1]
+                            last_token_line = min(tokens[close].end[0], len(pieces))
+                            last_pos = piece_positions[last_token_line - 1]
+                            removed_pos = bisect.bisect_left(removed_positions, start_pos)
+                            if removed_pos < len(removed_positions) and removed_positions[removed_pos] <= last_pos:
+                                changed_line = hunk.lines[removed_positions[removed_pos]][2]
+                                result.append((new, changed_line, 'uncertain',
+                                               'modified pytest.importorskip call'))
+                            elif removed_delimiter:
+                                result.append((new, pieces[token.start[0] - 1][2], 'uncertain',
+                                               'removed multiline string delimiter near pytest.importorskip'))
+                    if len(result) == call_result_start:
+                        unreported_positions.append(piece_positions[token.start[0] - 1])
+                    else:
+                        close = closes.get(open_index, len(tokens) - 1)
+                        end_line = min(tokens[close].end[0], len(pieces))
+                        reported_ranges.append((piece_positions[token.start[0] - 1],
+                                                piece_positions[end_line - 1]))
+                # A receiver may change while the rest of its call lies outside
+                # a zero-context hunk.
+                for index, token in enumerate(tokens):
+                    if (index not in matched_pytest and token.type == tokenize.NAME
+                            and token.string == 'pytest'
+                            and 0 < token.start[0] <= len(pieces)
+                            and pieces[token.start[0] - 1][0] == '+'
+                            and not (index + 2 < len(tokens) and tokens[index + 1].string == '.'
+                                     and tokens[index + 2].type == tokenize.NAME
+                                     and tokens[index + 2].string != 'importorskip')
+                            and (hunk.start > 1 or incomplete
+                                 or pieces[token.start[0] - 1][1].split('#', 1)[0].strip() == 'pytest'
+                                 or pieces[token.start[0] - 1][1].split('#', 1)[0].rstrip().endswith(('\\', '.')))):
+                        result.append((new, pieces[token.start[0] - 1][2], 'uncertain',
+                                       'pytest receiver in partial hunk'))
+                # A zero-context diff can omit the receiver of an added call.
+                for index, token in enumerate(tokens):
+                    if (index in matched_tokens or token.type != tokenize.NAME
+                            or token.string != 'importorskip' or index < 1
+                            or tokens[index - 1].string != '.'
+                            or (index >= 2 and tokens[index - 2].type == tokenize.NAME)):
+                        continue
+                    candidates = [token]
+                    if index + 1 < len(tokens) and tokens[index + 1].string == '(':
+                        candidates.append(tokens[index + 1])
+                    for candidate in candidates:
+                        line = candidate.start[0]
+                        if 0 < line <= len(pieces) and pieces[line - 1][0] == '+':
+                            result.append((new, pieces[line - 1][2], 'uncertain',
+                                           'importorskip receiver outside partial hunk'))
+                            matched_tokens.add(index)
+                            break
+                # A zero-context hunk can omit a continued receiver and dot.
+                if hunk.start > 1:
+                    for index, token in enumerate(tokens):
+                        if (index in matched_tokens or token.type != tokenize.NAME
+                                or token.string != 'importorskip'):
+                            continue
+                        candidates = [token]
+                        if index + 1 < len(tokens) and tokens[index + 1].string == '(':
+                            candidates.append(tokens[index + 1])
+                        for candidate in candidates:
+                            line = candidate.start[0]
+                            if 0 < line <= len(pieces) and pieces[line - 1][0] == '+':
+                                result.append((new, pieces[line - 1][2], 'uncertain',
+                                               'importorskip receiver outside partial hunk'))
+                                break
+                # Hunk boundaries can hide a triple-quoted string's opening
+                # delimiter. Treat candidates inside such strings as uncertain.
+                for token in tokens:
+                    if token.type != tokenize.STRING:
+                        continue
+                    line = token.start[0]
+                    end_line = min(token.end[0], len(pieces))
+                    if re.match(r'(?i)^[rub]*f', token.string):
+                        try:
+                            if len(token.string) > 131072:
+                                raise ValueError('f-string exceeds inspection limit')
+                            expression = ast.parse(token.string, mode='eval')
+                        except (SyntaxError, ValueError, SystemError, RecursionError, MemoryError, OverflowError):
+                            for index in range(line, end_line + 1):
+                                if pieces[index - 1][0] == '+':
+                                    result.append((new, pieces[index - 1][2], 'uncertain', 'cannot inspect f-string'))
+                                    break
+                            else:
+                                if 'importorskip' in token.string:
+                                    for kind, text, number in hunk.lines:
+                                        if kind in '+-':
+                                            result.append((new, number, 'uncertain', 'cannot inspect f-string'))
+                                            break
+                            continue
+                        for node in ast.walk(expression):
+                            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                                    and node.func.attr == 'importorskip'
+                                    and isinstance(node.func.value, ast.Name)
+                                    and node.func.value.id == 'pytest'):
+                                visible_call = True
+                                call_result_start = len(result)
+                                call_line = line + node.lineno - 1
+                                last_line = min(line + node.end_lineno - 1, len(pieces))
+                                if pieces[line - 1][0] == '+' and line < call_line:
+                                    result.append((new, pieces[line - 1][2], 'uncertain', 'added f-string prefix or delimiter'))
+                                for index in range(call_line, last_line + 1):
+                                    if pieces[index - 1][0] == '+':
+                                        func_end = line + node.func.end_lineno - 1
+                                        changed_line = pieces[index - 1][2]
+                                        if (not incomplete and not ambiguous_string_context and not other_hunks_removed_call and index <= func_end and changed_line not in removed_call_lines
+                                                and not (old_visible and old_call_modified)):
+                                            result.append((new, pieces[index - 1][2], 'skip', 'added pytest.importorskip('))
+                                        else:
+                                            result.append((new, pieces[index - 1][2], 'uncertain', 'modified pytest.importorskip call'))
+                                        break
+                                else:
+                                    removed_pos = bisect.bisect_left(removed_positions, piece_positions[call_line - 1])
+                                    if removed_pos < len(removed_positions) and removed_positions[removed_pos] <= piece_positions[last_line - 1]:
+                                        changed_line = hunk.lines[removed_positions[removed_pos]][2]
+                                        result.append((new, changed_line, 'uncertain', 'modified pytest.importorskip call'))
+                                    elif removed_delimiter:
+                                        result.append((new, pieces[call_line - 1][2], 'uncertain',
+                                                       'removed multiline string delimiter near pytest.importorskip'))
+                                if len(result) == call_result_start:
+                                    # Lines beginning with # can be f-string text,
+                                    # including executable replacement expressions.
+                                    token_start = piece_positions[line - 1]
+                                    token_end = piece_positions[end_line - 1]
+                                    changed_index = bisect.bisect_left(changed_positions, token_start)
+                                    if changed_index < len(changed_positions) and changed_positions[changed_index] <= token_end:
+                                        changed_line = hunk.lines[changed_positions[changed_index]][2]
+                                        result.append((new, changed_line, 'uncertain',
+                                                       'changed f-string may affect pytest.importorskip'))
+                                    else:
+                                        unreported_positions.append(piece_positions[call_line - 1])
+                                if len(result) != call_result_start:
+                                    reported_ranges.append((piece_positions[call_line - 1],
+                                                            piece_positions[last_line - 1]))
+                    elif line == end_line and '{' in token.string and 'importorskip' in token.string:
+                        if 0 < line <= len(pieces) and pieces[line - 1][0] == '+':
+                            result.append((new, pieces[line - 1][2], 'uncertain', 'possible f-string expression in partial hunk'))
+                    elif line != end_line:
+                        for index in range(line, end_line + 1):
+                            kind, text, number = pieces[index - 1]
+                            if kind == '+' and re.search(r'\bimportorskip\b', text):
+                                result.append((new, number, 'uncertain', 'importorskip within multiline string or partial hunk'))
+                # Any nearby edit can change whether a visible call executes.
+                # Report uncertainty rather than asserting the call is new.
+                if visible_call and not any('importorskip' in signal[3]
+                                            for signal in result[hunk_result_start:]):
+                    for kind, text, number in hunk.lines:
+                        if kind in '+-':
+                            result.append((new, number, 'uncertain',
+                                           'nearby change may affect pytest.importorskip'))
+                            break
+                # A newly reported call can itself have side effects. Do not
+                # assume its changed lines cannot affect another visible call.
+                if unreported_positions and reported_ranges:
+                    for kind, text, number in hunk.lines:
+                        if kind in '+-':
+                            result.append((new, number, 'uncertain',
+                                           'nearby change may affect another pytest.importorskip'))
+                            break
+                # A change elsewhere in the same file can affect a visible
+                # existing call, such as a module-level guard read by a test.
+                if unreported_positions:
+                    for changed_hunk, number in changed_hunks:
+                        if changed_hunk != hunk_index:
+                            result.append((new, number, 'uncertain',
+                                           'change in another hunk may affect pytest.importorskip'))
+                            break
+                if incomplete:
+                    # Unread context can contain the call whose arguments changed.
+                    unread = pieces[max(0, processed_line - 1):]
+                    if any(re.search(r'\bimportorskip\b', text)
+                           for _, text, _ in unread):
+                        for kind, text, number in hunk.lines:
+                            if kind in '+-':
+                                result.append((new, number, 'uncertain',
+                                               'unparsed importorskip in partial hunk'))
+                                break
+                # A partial hunk may start inside a multiline f-string, where
+                # a hash-prefixed line can contain executable expressions.
+                if hunk.start > 1:
+                    signaled_lines = {signal[1] for signal in result[hunk_result_start:]
+                                      if 'importorskip' in signal[3]}
+                    has_change = any(kind in '+-' for kind, _, _ in hunk.lines)
+                    for kind, text, number in hunk.lines:
+                        if (kind in '+ ' and has_change and comment(text) and re.search(r'\bimportorskip\b', text)
+                                and number not in signaled_lines):
+                            result.append((new, number, 'uncertain',
+                                           'possible importorskip in partial string context'))
+                            signaled_lines.add(number)
+            if test and removed > added:
+                result.append((new, hunk.start, 'weakened',
+                               'removed {} assertion line(s), added {}'.format(removed, added)))
+    return result

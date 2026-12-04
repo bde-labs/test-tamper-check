@@ -1,0 +1,6 @@
+diff --git a/tests/test_example.py b/tests/test_example.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_example.py
+@@ -0,0 +1 @@
++assert True

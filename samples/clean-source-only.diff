@@ -1,0 +1,6 @@
+diff --git a/src/example.py b/src/example.py
+--- a/src/example.py
++++ b/src/example.py
+@@ -1 +1 @@
+-old = 1
++new = 2

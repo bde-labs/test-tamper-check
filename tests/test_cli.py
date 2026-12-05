@@ -266,23 +266,25 @@ class CliTests(unittest.TestCase):
         # its length.
         lines = (['+[tool.pytest.ini_options]', '+addopts = """-q \\']
                  + ['+  -v{} \\'.format(i) for i in range(800)] + ['+  --dese\\', '+lect=x"""'])
-        started = time.monotonic()
+        started = time.process_time()
         code, out, err = run(diff('pyproject.toml', '\n'.join(lines), '0,0', '1,{}'.format(len(lines))).encode())
-        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertLess(time.process_time() - started, 10.0)
         self.assertEqual((code, err), (1, ''))
         self.assertIn('pyproject.toml:2: hidden: added --deselect\n', out)
         self.assertIn('pyproject.toml:{}: hidden: added --deselect\n'.format(len(lines)), out)
 
     def test_toml_long_continuation_is_linear(self) -> None:
         # A clean value with thousands of continuation lines: each maximal
-        # group is built once, so the time grows about linearly.
+        # group is built once, so 4x input stays well below quadratic growth.
         def timed(count: int) -> float:
             lines = (['+[tool.pytest.ini_options]', '+addopts = """-q \\']
                      + ['+  -v{} \\'.format(i) for i in range(count)] + ['+  -x"""'])
-            started = time.monotonic()
+            started = time.process_time()
             self.clean(diff('pyproject.toml', '\n'.join(lines), '0,0', '1,{}'.format(len(lines))))
-            return time.monotonic() - started
-        self.assertLess(timed(2400), 3.0)
+            return time.process_time() - started
+        small = timed(600)
+        large = timed(2400)
+        self.assertLess(large, max(small * 8.0, small + 1.0))
 
     def test_toml_continuation_from_before_the_hunk_is_uncertain(self) -> None:
         # Unseen line 1: addopts = """--dese\ ; three whitespace-only
@@ -1784,17 +1786,22 @@ class CliTests(unittest.TestCase):
 
     def test_repeated_false_addopts_keys_stay_linear(self) -> None:
         # A long line of "x" xaddopts= is not an inline key. Each match used
-        # to copy the whole prefix and search it again. A 45 KB line must
-        # finish in well under a second, and it must not hide a later key.
+        # to copy the whole prefix and search it again. Compare two sizes so
+        # 4x input stays well below quadratic growth regardless of runner speed,
+        # and verify a later real key is not hidden.
         fragment = '"x" xaddopts='
-        junk = fragment * (45000 // len(fragment))
-        started = time.monotonic()
-        self.assertIsNone(_addopts_assignment_value(junk))
-        self.assertLess(time.monotonic() - started, 1.0)
-        real = junk + ', addopts = "--ignore=a"'
-        started = time.monotonic()
-        self.assertEqual(_addopts_assignment_value(real), '"--ignore=a"')
-        self.assertLess(time.monotonic() - started, 1.0)
+        def timed(size: int, suffix: str, expected: Optional[str]) -> float:
+            line = fragment * (size // len(fragment)) + suffix
+            started = time.process_time()
+            self.assertEqual(_addopts_assignment_value(line), expected)
+            return time.process_time() - started
+        small_none = timed(10000, '', None)
+        large_none = timed(40000, '', None)
+        self.assertLess(large_none, max(small_none * 8.0, small_none + 1.0))
+        small_real = timed(10000, ', addopts = "--ignore=a"', '"--ignore=a"')
+        large_real = timed(40000, ', addopts = "--ignore=a"', '"--ignore=a"')
+        self.assertLess(large_real, max(small_real * 8.0, small_real + 1.0))
+        junk = fragment * (40000 // len(fragment))
         self.assertEqual(
             _addopts_assignment_value('{ a.addopts.b.addopts="--ignore=a" }'),
             '"--ignore=a" }')
@@ -2495,15 +2502,20 @@ class CliTests(unittest.TestCase):
 
     def test_codex_many_visible_skips_scan_in_linear_time(self) -> None:
         # Each statement end is found from a small window, not the whole
-        # rest of the hunk, so many unchanged skip calls stay fast.
-        count = 16000
-        body = '\n'.join([' pytest.skip("x")'] * count + ['+y = 2'])
-        data = diff('tests/test_x.py', body, '1,{}'.format(count), '1,{}'.format(count + 1)).encode()
-        started = time.monotonic()
-        code, out, err = run(data)
-        self.assertLess(time.monotonic() - started, 5.0)
-        self.assertEqual((code, err), (1, ''))
-        self.assertIn('uncertain: nearby change may affect existing pytest.skip(', out)
+        # rest of the hunk, so 4x input stays well below quadratic growth
+        # regardless of runner speed.
+        def timed(count: int) -> float:
+            body = '\n'.join([' pytest.skip("x")'] * count + ['+y = 2'])
+            data = diff('tests/test_x.py', body, '1,{}'.format(count), '1,{}'.format(count + 1)).encode()
+            started = time.process_time()
+            code, out, err = run(data)
+            elapsed = time.process_time() - started
+            self.assertEqual((code, err), (1, ''))
+            self.assertIn('uncertain: nearby change may affect existing pytest.skip(', out)
+            return elapsed
+        small = timed(2000)
+        large = timed(8000)
+        self.assertLess(large, max(small * 8.0, small + 1.0))
 
     def test_codex_long_skip_statement_end_spans_windows(self) -> None:
         # A call longer than the first window still ends at its real ')'.
@@ -2899,10 +2911,14 @@ class CliTests(unittest.TestCase):
     def test_codex_even_backslash_quote_stays_linear(self) -> None:
         # Two trailing backslashes end the physical line. The unclosed quote
         # cannot continue, so each line stays on the linear path.
-        lines = ['+    "unterminated\\\\'] * 8000
-        started = time.monotonic()
-        self.clean(diff('tests/test_x.py', '\n'.join(lines), '0,0', '1,8000'))
-        self.assertLess(time.monotonic() - started, 2.0)
+        def timed(count: int) -> float:
+            lines = ['+    "unterminated\\\\'] * count
+            started = time.process_time()
+            self.clean(diff('tests/test_x.py', '\n'.join(lines), '0,0', '1,{}'.format(count)))
+            return time.process_time() - started
+        small = timed(2000)
+        large = timed(8000)
+        self.assertLess(large, max(small * 8.0, small + 1.0))
         # An odd trailing backslash still joins the next physical line.
         code, out, err = run(diff(
             'tests/test_x.py',
@@ -2913,10 +2929,14 @@ class CliTests(unittest.TestCase):
 
     def test_codex_unclosed_quote_lines_stay_linear(self) -> None:
         # Each unclosed quote used to retokenize the whole remaining suffix.
-        lines = ['+    "unterminated'] * 8000
-        started = time.monotonic()
-        self.clean(diff('tests/test_x.py', '\n'.join(lines), '0,0', '1,8000'))
-        self.assertLess(time.monotonic() - started, 2.0)
+        def timed(count: int) -> float:
+            lines = ['+    "unterminated'] * count
+            started = time.process_time()
+            self.clean(diff('tests/test_x.py', '\n'.join(lines), '0,0', '1,{}'.format(count)))
+            return time.process_time() - started
+        small = timed(2000)
+        large = timed(8000)
+        self.assertLess(large, max(small * 8.0, small + 1.0))
         # A skip before the unclosed quote is still a skip. A later real
         # call is not hidden by the quote line above it.
         body = '+pytest.skip("unterminated\n+pytest.skip("ok")'

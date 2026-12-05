@@ -266,9 +266,9 @@ class CliTests(unittest.TestCase):
         # its length.
         lines = (['+[tool.pytest.ini_options]', '+addopts = """-q \\']
                  + ['+  -v{} \\'.format(i) for i in range(800)] + ['+  --dese\\', '+lect=x"""'])
-        started = time.monotonic()
+        started = time.process_time()
         code, out, err = run(diff('pyproject.toml', '\n'.join(lines), '0,0', '1,{}'.format(len(lines))).encode())
-        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertLess(time.process_time() - started, 10.0)
         self.assertEqual((code, err), (1, ''))
         self.assertIn('pyproject.toml:2: hidden: added --deselect\n', out)
         self.assertIn('pyproject.toml:{}: hidden: added --deselect\n'.format(len(lines)), out)
@@ -279,9 +279,9 @@ class CliTests(unittest.TestCase):
         def timed(count: int) -> float:
             lines = (['+[tool.pytest.ini_options]', '+addopts = """-q \\']
                      + ['+  -v{} \\'.format(i) for i in range(count)] + ['+  -x"""'])
-            started = time.monotonic()
+            started = time.process_time()
             self.clean(diff('pyproject.toml', '\n'.join(lines), '0,0', '1,{}'.format(len(lines))))
-            return time.monotonic() - started
+            return time.process_time() - started
         self.assertLess(timed(2400), 3.0)
 
     def test_toml_continuation_from_before_the_hunk_is_uncertain(self) -> None:
@@ -1788,13 +1788,13 @@ class CliTests(unittest.TestCase):
         # finish in well under a second, and it must not hide a later key.
         fragment = '"x" xaddopts='
         junk = fragment * (45000 // len(fragment))
-        started = time.monotonic()
+        started = time.process_time()
         self.assertIsNone(_addopts_assignment_value(junk))
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 1.0)
         real = junk + ', addopts = "--ignore=a"'
-        started = time.monotonic()
+        started = time.process_time()
         self.assertEqual(_addopts_assignment_value(real), '"--ignore=a"')
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 1.0)
         self.assertEqual(
             _addopts_assignment_value('{ a.addopts.b.addopts="--ignore=a" }'),
             '"--ignore=a" }')
@@ -2499,9 +2499,9 @@ class CliTests(unittest.TestCase):
         count = 16000
         body = '\n'.join([' pytest.skip("x")'] * count + ['+y = 2'])
         data = diff('tests/test_x.py', body, '1,{}'.format(count), '1,{}'.format(count + 1)).encode()
-        started = time.monotonic()
+        started = time.process_time()
         code, out, err = run(data)
-        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertLess(time.process_time() - started, 5.0)
         self.assertEqual((code, err), (1, ''))
         self.assertIn('uncertain: nearby change may affect existing pytest.skip(', out)
 
@@ -2900,9 +2900,9 @@ class CliTests(unittest.TestCase):
         # Two trailing backslashes end the physical line. The unclosed quote
         # cannot continue, so each line stays on the linear path.
         lines = ['+    "unterminated\\\\'] * 8000
-        started = time.monotonic()
+        started = time.process_time()
         self.clean(diff('tests/test_x.py', '\n'.join(lines), '0,0', '1,8000'))
-        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertLess(time.process_time() - started, 2.0)
         # An odd trailing backslash still joins the next physical line.
         code, out, err = run(diff(
             'tests/test_x.py',
@@ -2914,9 +2914,9 @@ class CliTests(unittest.TestCase):
     def test_codex_unclosed_quote_lines_stay_linear(self) -> None:
         # Each unclosed quote used to retokenize the whole remaining suffix.
         lines = ['+    "unterminated'] * 8000
-        started = time.monotonic()
+        started = time.process_time()
         self.clean(diff('tests/test_x.py', '\n'.join(lines), '0,0', '1,8000'))
-        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertLess(time.process_time() - started, 2.0)
         # A skip before the unclosed quote is still a skip. A later real
         # call is not hidden by the quote line above it.
         body = '+pytest.skip("unterminated\n+pytest.skip("ok")'

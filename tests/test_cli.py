@@ -2963,3 +2963,75 @@ class CliTests(unittest.TestCase):
         self.assertEqual((code, err), (1, ''))
         self.assertIn('tests/test_x.py:1: skip: added pytest.skip(\n', out)
         self.assertIn('tests/test_x.py:2: skip: added pytest.skip(\n', out)
+
+    def test_codex_grouped_assertion_with_paren_on_next_line(self) -> None:
+        # Inside brackets Python joins `self.assertEqual` and a later `(...)`
+        # into one call without a backslash. Removing the receiver line
+        # removes that call.
+        removed = (
+            'tests/test_x.py:1: weakened: removed 1 assertion line(s), added 0\n'
+            'tamper signals: 1\n'
+        )
+        for body, old, new in (
+                ('         (\n-            self.assertEqual\n             (x, y)\n         )', '1,4', '1,3'),
+                ('         (\n-            self.fail  # why\n             ("bad")\n         )', '1,4', '1,3'),
+                ('         (\n-            self.assertEqual\n+            print\n             (x, y)\n         )',
+                 '1,4', '1,4'),
+                ('         (\n-            self.assertEqual\n-            (x, y)\n         )', '1,4', '1,2'),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(
+                    run(diff('tests/test_x.py', body, old, new).encode()),
+                    (1, removed, ''))
+        # Moving the grouped call keeps the counts equal.
+        self.clean(diff(
+            'tests/test_x.py',
+            '-        (self.assertEqual\n-            (x, y))\n+        (self.assertEqual\n+         (x, y))',
+            '1,2', '1,2'))
+        self.clean(diff(
+            'tests/test_x.py',
+            '         (\n-            self.assertEqual\n+            self.assertEqual  # same\n'
+            '             (x, y)\n         )',
+            '1,4', '1,4'))
+        # A method reference whose next line is not a call stays clean.
+        self.clean(diff(
+            'tests/test_x.py',
+            '-        check = self.assertEqual\n         x = 1', '1,2', '1,1'))
+        # Removing the '(' tail after a context receiver removes the call.
+        for body, old, new in (
+                ('         (\n             self.assertEqual\n-            (x, y)\n         )', '1,4', '1,3'),
+                ('         (\n             self.assertEqual\n             # note\n-            (x, y)\n         )',
+                 '1,5', '1,4'),
+                ('         (\n             self.assertEqual\n-            (x, y)\n+            # disabled\n         )',
+                 '1,4', '1,4'),
+                ('         (\n-            self.assertEqual\n             # note\n             (x, y)\n         )',
+                 '1,5', '1,4'),
+        ):
+            with self.subTest(tail_removal=body):
+                self.assertEqual(
+                    run(diff('tests/test_x.py', body, old, new).encode()),
+                    (1, removed, ''))
+        # Replacing or adding the '(' tail after a context receiver stays clean.
+        self.clean(diff(
+            'tests/test_x.py',
+            '         (\n             self.assertEqual\n-            (x, y)\n+            (x, z)\n         )',
+            '1,4', '1,4'))
+        self.clean(diff(
+            'tests/test_x.py',
+            '         (\n             self.assertEqual\n+            (x, y)\n         )',
+            '1,3', '1,4'))
+        # Adding blank or comment trivia before an unchanged '(' tail stays clean.
+        for trivia in ('+', '+            # keep checking'):
+            with self.subTest(trivia=trivia):
+                self.clean(diff(
+                    'tests/test_x.py',
+                    '         (\n-            self.assertEqual\n+            self.assertEqual\n'
+                    + trivia + '\n             (x, y)\n         )',
+                    '1,4', '1,5'))
+
+    def test_codex_docstring_text_with_assertion_call_is_not_code(self) -> None:
+        # Text inside a docstring opened before the changed line is not code.
+        self.clean(diff(
+            'tests/test_x.py',
+            '         """Docs.\n-        Example: self.assertTrue(x)\n+        Example: other\n         """',
+            '1,3', '1,3'))

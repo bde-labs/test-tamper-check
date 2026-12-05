@@ -2779,6 +2779,44 @@ def assertion(text: str, in_string: Union[bool, str] = False) -> bool:
         return False
 
 
+def _implicit_call_tail(lines: List[Tuple[str, str, int]], index: int,
+                        side: str, inside: Optional[List[str]]) -> Optional[int]:
+    """Return the line that opens the call of an assertion head at index on side.
+
+    Inside brackets Python joins lines without a backslash, so
+    `(` / `self.assertEqual` / `(x, y)` / `)` is one call. The head line
+    holds only the method reference. The next non-trivia line of `side`, or a
+    context line, starts with the '(' that calls it. Lines of the other side
+    and blank or `#` comment lines are skipped. Outside brackets those two
+    lines are two statements; the hunk cannot show the bracket depth, so that
+    rare form fails closed.
+    """
+    head = _code_text(lines[index][1].rstrip('\r\n')).rstrip()
+    if not head or assertion(head) or not assertion(head + '('):
+        return None
+    other = '+' if side == '-' else '-'
+    cursor = index + 1
+    while cursor < len(lines):
+        line_kind = lines[cursor][0]
+        if line_kind == other:
+            cursor += 1
+            continue
+        if line_kind not in (side, ' '):
+            return None
+        if inside is not None and inside[cursor]:
+            return None
+        stripped = lines[cursor][1].strip()
+        if not stripped or stripped.startswith('#'):
+            cursor += 1
+            continue
+        break
+    if cursor >= len(lines):
+        return None
+    if not lines[cursor][1].lstrip().startswith('('):
+        return None
+    return cursor
+
+
 def _continued_assertion_groups(
         lines: List[Tuple[str, str, int]],
         inside: Optional[List[str]],
@@ -2798,10 +2836,37 @@ def _continued_assertion_groups(
     index = 0
     while index < count:
         kind, text, _number = lines[index]
-        if kind not in '+-' or not _python_explicit_continuation(text):
+        if inside is not None and inside[index]:
             index += 1
             continue
-        if inside is not None and inside[index]:
+        if kind == ' ':
+            if not _python_explicit_continuation(text):
+                old_tail = _implicit_call_tail(lines, index, '-', inside)
+                new_tail = _implicit_call_tail(lines, index, '+', inside)
+                old_changed = old_tail is not None and lines[old_tail][0] == '-'
+                new_changed = new_tail is not None and lines[new_tail][0] == '+'
+                head_code = _code_text(text.rstrip('\r\n')).rstrip()
+                if old_changed and new_tail is None:
+                    if old_tail not in heads and old_tail not in tails:
+                        heads[old_tail] = head_code + lines[old_tail][1].strip()
+                elif new_changed and old_tail is None:
+                    if new_tail not in heads and new_tail not in tails:
+                        heads[new_tail] = head_code + lines[new_tail][1].strip()
+                elif old_changed and new_changed:
+                    if old_tail not in heads and old_tail not in tails:
+                        heads[old_tail] = head_code + lines[old_tail][1].strip()
+                    if new_tail not in heads and new_tail not in tails:
+                        heads[new_tail] = head_code + lines[new_tail][1].strip()
+            index += 1
+            continue
+        if kind not in '+-':
+            index += 1
+            continue
+        if not _python_explicit_continuation(text):
+            implicit = _implicit_call_tail(lines, index, kind, inside)
+            if implicit is not None:
+                heads[index] = _code_text(text.rstrip('\r\n')).rstrip() + lines[implicit][1].strip()
+                tails.add(implicit)
             index += 1
             continue
         head_body = text.rstrip('\r\n')[:-1]

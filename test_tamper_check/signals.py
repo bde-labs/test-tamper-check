@@ -1797,7 +1797,7 @@ def _toml_option_texts(hunk_lines: List[Tuple[str, str, int]],
             joined = ''.join(parts)
             variants = [joined]
             for state in sorted(text_states.get((position, text), {''})):
-                decoded = _decode_toml_basic_escapes(joined, state)
+                decoded = _decode_toml_basic_escapes(joined, state, protect=True)
                 if decoded not in variants:
                     variants.append(decoded)
             for variant in variants:
@@ -1837,7 +1837,10 @@ def _outside_quote_split(text: str) -> List[str]:
     """Split on whitespace, commas and brackets that sit outside quotes.
 
     Spaces inside a balanced quote stay in that argument. Quote marks
-    concatenate. A backslash keeps the next character and is dropped.
+    concatenate. Outside quotes a backslash keeps the next character and
+    is dropped. Inside double quotes it is dropped only before a double
+    quote or a backslash, as in shlex, so "\\--ignore=x" is the token
+    \\--ignore=x. Inside single quotes it is plain text.
     An unbalanced quote cannot hide the rest of the line: the marks are
     removed and the line is split, so a real option is still reported.
     """
@@ -1852,7 +1855,7 @@ def _outside_quote_split(text: str) -> List[str]:
     while index < size:
         char = text[index]
         if quote:
-            if char == '\\' and quote == '"' and index + 1 < size:
+            if char == '\\' and quote == '"' and index + 1 < size and text[index + 1] in '"\\':
                 index += 1
                 current.append(text[index])
             elif char == quote:
@@ -1880,7 +1883,7 @@ def _scan_ini_quotes(text: str, quote: str = '') -> Tuple[List[str], str]:
     """Split one INI line outside quotes. Return the quote still open.
 
     Quote marks concatenate, as shlex does, so ``--ignore""warnings`` is
-    one token. A backslash keeps the next character and is dropped. Text
+    one token. Backslashes follow shlex, as in _outside_quote_split. Text
     inside a quote that is still open at the end of the line is not a
     token yet. The next line of the same addopts value continues it.
     When that quote never closes in the visible value, the caller also
@@ -1900,7 +1903,7 @@ def _scan_ini_quotes(text: str, quote: str = '') -> Tuple[List[str], str]:
     while index < size:
         char = text[index]
         if quote:
-            if char == '\\' and quote == '"' and index + 1 < size:
+            if char == '\\' and quote == '"' and index + 1 < size and text[index + 1] in '"\\':
                 index += 1
                 current.append(text[index])
             elif char == quote:
@@ -2248,8 +2251,10 @@ def _addopts_tokens(text: str, toml: bool = False) -> List[str]:
     --log-format and one argument, not an --ignore option. Quote marks
     concatenate, so --ignore""warnings is --ignorewarnings. An equals sign
     stays inside the token, so --log-format="--ignore" is one token.
-    Backslashes are removed with the quotes, so \\--deselect and
-    --dese"lect" both become --deselect.
+    A backslash outside quotes is removed, so \\--deselect and
+    --dese"lect" both become --deselect. Inside quotes a backslash stays,
+    as in shlex, unless it escapes a double quote or a backslash inside
+    double quotes. So '\\--ignore=x' and "\\--ignore=x" are not options.
 
     A TOML string is unwrapped before that split, so addopts = "--reruns 3"
     is --reruns and 3. A TOML array element stays one item. A glued addopts
@@ -2374,7 +2379,7 @@ def _value_tokens(lines: List[Tuple[int, str, bool]], toml: bool) -> List[Tuple[
                 positions.add(position)
                 if char == quote:
                     quote = ''
-                elif char == '\\' and quote == '"' and index + 1 < len(text):
+                elif char == '\\' and quote == '"' and index + 1 < len(text) and text[index + 1] in '"\\':
                     index += 1
                     current.append(text[index])  # type: ignore
                 else:
@@ -2596,20 +2601,29 @@ def comment(text: str, config: bool = False) -> bool:
 
 
 def _python_string_state(text: str, state: str) -> str:
-    """Return the multiline string delimiter open at the end of one Python
-    line, or ''. ``state`` is the delimiter open at the start of the line.
-    A multiline f-string state has a leading 'f', for example 'f\"\"\"'.
+    """Return the string delimiter open at the end of one Python line, or
+    ''. ``state`` is the delimiter open at the start of the line. An
+    f-string state has a leading 'f', for example 'f\"\"\"'.
 
-    Single-quoted strings end on their line. A '#' outside a string starts a
-    comment. A backslash escapes the next character inside any string.
+    A triple-quoted string stays open until its closing delimiter. A
+    single-quoted string stays open past the end of a line only when the
+    line ends with a backslash continuation, for example `"Example \\`;
+    without one it ends there (it is unterminated). A '#' outside a string
+    starts a comment. A backslash escapes the next character inside any
+    string.
     """
     index, length = 0, len(text)
+    if length and text[-1] == '\r':
+        length -= 1
     while index < length:
         if state:
+            delimiter = state.lstrip('f')
             if text[index] == '\\':
                 index += 2
-            elif text.startswith(state[-3:], index):
-                index += 3
+                if index > length and len(delimiter) == 1:
+                    return state
+            elif text.startswith(delimiter, index):
+                index += len(delimiter)
                 state = ''
             else:
                 index += 1
@@ -2622,18 +2636,14 @@ def _python_string_state(text: str, state: str) -> str:
                                                       or text[index - 1] == '_')):
             quote = opener.group(1)
             index = opener.end()
-            if len(quote) == 3:
-                # An f-string state is marked with a leading 'f': its
-                # replacement fields hold executable code.
-                state = ('f' + quote if 'f' in opener.group(0)[:-3].lower()
-                         else quote)
-                continue
-            while index < length and text[index] != quote:
-                index += 2 if text[index] == '\\' else 1
+            # An f-string state is marked with a leading 'f': its
+            # replacement fields hold executable code.
+            state = ('f' + quote if 'f' in opener.group(0)[:-len(quote)].lower()
+                     else quote)
+        else:
             index += 1
-            continue
-        index += 1
-    return state
+    # A single-quoted string not continued by a backslash ends here.
+    return state if len(state.lstrip('f')) == 3 else ''
 
 
 def _python_inside_string(hunk_lines: List[Tuple[str, str, int]]) -> List[str]:
@@ -2708,15 +2718,16 @@ def _hidden_removed_assertion(hunk_lines: List[Tuple[str, str, int]]) -> Optiona
 
 
 def _after_string(text: str, delimiter: str) -> Optional[str]:
-    """Return the text after the multiline string with the given delimiter
-    closes on this line, or None when it stays open. A backslash escapes the
-    next character inside the string, as in _python_string_state."""
+    """Return the text after the string with the given delimiter (a triple
+    quote, or a single quote continued from an earlier line) closes on this
+    line, or None when it stays open. A backslash escapes the next character
+    inside the string, as in _python_string_state."""
     index = 0
     while index < len(text):
         if text[index] == '\\':
             index += 2
         elif text.startswith(delimiter, index):
-            return text[index + 3:]
+            return text[index + len(delimiter):]
         else:
             index += 1
     return None
@@ -2737,7 +2748,7 @@ def assertion(text: str, in_string: Union[bool, str] = False) -> bool:
         in_string = False
     if in_string:
         rest = (_after_string(text, in_string)
-                if isinstance(in_string, str) and len(in_string) == 3 else None)
+                if isinstance(in_string, str) and len(in_string) in (1, 3) else None)
         if rest is None:
             return False
         text = rest
@@ -2779,6 +2790,49 @@ def assertion(text: str, in_string: Union[bool, str] = False) -> bool:
         return False
 
 
+def _inside_non_fstring(inside: Optional[List[str]], index: int) -> bool:
+    """Return whether ``index`` starts inside a non-f-string literal."""
+    return inside is not None and bool(inside[index]) and not inside[index].startswith('f')
+
+
+def _implicit_call_tail(lines: List[Tuple[str, str, int]], index: int,
+                        side: str, inside: Optional[List[str]]) -> Optional[int]:
+    """Return the line that opens the call of an assertion head at index on side.
+
+    Inside brackets Python joins lines without a backslash, so
+    `(` / `self.assertEqual` / `(x, y)` / `)` is one call. The head line
+    holds only the method reference. The next non-trivia line of `side`, or a
+    context line, starts with the '(' that calls it. Lines of the other side
+    and blank or `#` comment lines are skipped. Outside brackets those two
+    lines are two statements; the hunk cannot show the bracket depth, so that
+    rare form fails closed.
+    """
+    head = _code_text(lines[index][1].rstrip('\r\n')).rstrip()
+    if not head or assertion(head) or not assertion(head + '('):
+        return None
+    other = '+' if side == '-' else '-'
+    cursor = index + 1
+    while cursor < len(lines):
+        line_kind = lines[cursor][0]
+        if line_kind == other:
+            cursor += 1
+            continue
+        if line_kind not in (side, ' '):
+            return None
+        if _inside_non_fstring(inside, cursor):
+            return None
+        stripped = lines[cursor][1].strip()
+        if not stripped or stripped.startswith('#'):
+            cursor += 1
+            continue
+        break
+    if cursor >= len(lines):
+        return None
+    if not lines[cursor][1].lstrip().startswith('('):
+        return None
+    return cursor
+
+
 def _continued_assertion_groups(
         lines: List[Tuple[str, str, int]],
         inside: Optional[List[str]],
@@ -2798,10 +2852,37 @@ def _continued_assertion_groups(
     index = 0
     while index < count:
         kind, text, _number = lines[index]
-        if kind not in '+-' or not _python_explicit_continuation(text):
+        if _inside_non_fstring(inside, index):
             index += 1
             continue
-        if inside is not None and inside[index]:
+        if kind == ' ':
+            if not _python_explicit_continuation(text):
+                old_tail = _implicit_call_tail(lines, index, '-', inside)
+                new_tail = _implicit_call_tail(lines, index, '+', inside)
+                old_changed = old_tail is not None and lines[old_tail][0] == '-'
+                new_changed = new_tail is not None and lines[new_tail][0] == '+'
+                head_code = _code_text(text.rstrip('\r\n')).rstrip()
+                if old_changed and new_tail is None:
+                    if old_tail not in heads and old_tail not in tails:
+                        heads[old_tail] = head_code + lines[old_tail][1].strip()
+                elif new_changed and old_tail is None:
+                    if new_tail not in heads and new_tail not in tails:
+                        heads[new_tail] = head_code + lines[new_tail][1].strip()
+                elif old_changed and new_changed:
+                    if old_tail not in heads and old_tail not in tails:
+                        heads[old_tail] = head_code + lines[old_tail][1].strip()
+                    if new_tail not in heads and new_tail not in tails:
+                        heads[new_tail] = head_code + lines[new_tail][1].strip()
+            index += 1
+            continue
+        if kind not in '+-':
+            index += 1
+            continue
+        if not _python_explicit_continuation(text):
+            implicit = _implicit_call_tail(lines, index, kind, inside)
+            if implicit is not None:
+                heads[index] = _code_text(text.rstrip('\r\n')).rstrip() + lines[implicit][1].strip()
+                tails.add(implicit)
             index += 1
             continue
         head_body = text.rstrip('\r\n')[:-1]
@@ -2828,7 +2909,7 @@ def _continued_assertion_groups(
                     break
                 cursor += 1
                 continue
-            if inside is not None and inside[cursor]:
+            if _inside_non_fstring(inside, cursor):
                 break
             piece = lines[cursor][1]
             included.append(cursor)
